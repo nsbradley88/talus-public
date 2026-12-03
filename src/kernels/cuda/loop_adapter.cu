@@ -881,6 +881,7 @@ bool read_sidecar(const std::string& st_path, LoopAdapter& cfg, float& ckpt_omeg
         note = "no sidecar " + jpath + ": Strata's defaults (core [16,32), coda 8, alpha 32, gated_workspace)";
         return true;
     }
+    cfg.sidecar_path = jpath;
     const std::string txt((std::istreambuf_iterator<char>(jf)), std::istreambuf_iterator<char>());
     JsonVal root;
     if (!parse_json(txt, root) || root.type != JsonVal::kObj) {
@@ -1008,6 +1009,7 @@ bool loop_adapter_load(const std::string& path, int num_passes, float cd_omega, 
         return false;
     }
     cfg.is_loaded = true;
+    cfg.vhead_tiled = vhead_tile_on();
     g_pub = cfg;
     // tensors the engine does not read: the training run's DFlash bridges, anything newer
     int ignored_bridges = 0, unread = 0;

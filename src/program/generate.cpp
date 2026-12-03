@@ -8689,6 +8689,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
+                // a loaded loop adapter changes every state the session holds: its file and sidecar are model inputs
+                // (unloaded: nothing added, the fingerprint is the stock one)
+                if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+                    files.push_back({"loop adapter", la.ckpt_path});
+                    if (!la.sidecar_path.empty()) files.push_back({"loop adapter sidecar", la.sidecar_path});
+                }
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -8726,6 +8732,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // the loop's settings as loaded (unloaded: none, the stock list)
+                if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+                    uint32_t omega = 0;
+                    std::memcpy(&omega, &la.cd_omega, sizeof omega);
+                    for (const auto& sw : std::initializer_list<std::pair<const char*, int64_t>>{
+                             {"loop_passes", la.num_passes}, {"loop_core_start", la.core_start},
+                             {"loop_core_end", la.core_end}, {"loop_cd_omega_bits", (int64_t) omega},
+                             {"loop_cd_ref_first", la.cd_ref_first}, {"loop_cd_rms_match", la.cd_rms_match},
+                             {"loop_vhead_tiled", la.vhead_tiled}})
+                        c.switches.emplace_back(sw.first, sw.second);
+                }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;

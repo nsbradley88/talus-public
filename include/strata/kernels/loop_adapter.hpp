@@ -88,6 +88,8 @@ struct LoopAdapter {
     uint64_t device_bytes = 0;     ///< device memory the adapter holds (weights + fixed scratch)
     std::string mode = "gated_workspace";
     std::string ckpt_path;
+    std::string sidecar_path;      ///< the sidecar `<stem>.json` read at load ("" when there was none)
+    bool vhead_tiled = true;       ///< the GDN LoRAs' value heads reordered to the GGUF's tiled order (TALUS_LOOP_VHEAD_ORDER)
 
     bool loaded() const { return is_loaded && num_passes >= 2; }
     int core_len() const { return core_end - core_start; }
