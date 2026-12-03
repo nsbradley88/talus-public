@@ -84,6 +84,7 @@
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -699,6 +700,10 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Looped Qwen3.8-Flash-Next (strata/kernels/loop_adapter.hpp, docs/LOOPED.md).  Opt-in: none by default.
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors + its sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N: core passes T (2..8; 0 = 2 with an adapter; -1 = off)
+    float loop_cd_omega = -1.0f;           ///< --loop-cd-omega F: LoopCD-Hidden weight (< 0: the checkpoint's, else 0)
 };
 
 void usage() {
@@ -845,6 +850,10 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next: the recurrent-core adapter (.safetensors, format v3, with\n"
+                 "                       its sibling .json).  Experimental - see docs/LOOPED.md.  One GPU, no --batch\n"
+                 "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2); off: the adapter is not loaded\n"
+                 "  --loop-cd-omega F    LoopCD-Hidden weight after the last pass (default: the checkpoint's, 0 = off)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2270,6 +2279,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") {
+            const std::string v = next("--loop-passes");
+            if (v == "off") o.loop_passes = -1;
+            else {
+                char* end = nullptr;
+                const long n = std::strtol(v.c_str(), &end, 10);
+                if (end == v.c_str() || *end != '\0' || n < 2 || n > 8) {
+                    std::fprintf(stderr, "--loop-passes: 2..8 or off, got '%s'\n", v.c_str());
+                    return 2;
+                }
+                o.loop_passes = (int) n;
+            }
+        }
+        else if (a == "--loop-cd-omega") {
+            const std::string v = next("--loop-cd-omega");
+            char* end = nullptr;
+            const float w = std::strtof(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0' || !std::isfinite(w) || w < 0.0f) {
+                std::fprintf(stderr, "--loop-cd-omega: a number >= 0, got '%s'\n", v.c_str());
+                return 2;
+            }
+            o.loop_cd_omega = w;
+        }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -3381,6 +3414,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "talus generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+    // --loop-adapter: loaded before anything is sized (session_bytes / session_init, the prompt path's carve, the
+    // verifier's arena and the expert cache's free-memory reading all see its extra state and its weights)
+    if (!o.loop_adapter.empty() && o.loop_passes >= 0) {
+        const char* why = o.batch != 0 ? "--batch"
+                        : !o.layer_split.empty() ? "--layer-split (it runs on one GPU)"
+                        : o.peer_device >= 0 ? "--peer-device (it runs on one GPU)"
+                        : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "talus generate: --loop-adapter does not run with %s\n", why);
+            return 2;
+        }
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, o.loop_passes > 0 ? o.loop_passes : 2, o.loop_cd_omega,
+                                                g, loop_sum, loop_err)) {
+            std::fprintf(stderr, "talus generate: --loop-adapter: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "talus generate: loop adapter (experimental, docs/LOOPED.md): %s\n", loop_sum.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "talus generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -8637,6 +8689,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
+                // a loaded loop adapter changes every state the session holds: its file and sidecar are model inputs
+                // (unloaded: nothing added, the fingerprint is the stock one)
+                if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+                    files.push_back({"loop adapter", la.ckpt_path});
+                    if (!la.sidecar_path.empty()) files.push_back({"loop adapter sidecar", la.sidecar_path});
+                }
                 uint64_t fp = 0;
                 // each file is one blocking read of at most 2 MiB (head and tail): announced before it starts
                 if (next_file) next_file();
@@ -8674,6 +8732,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // the loop's settings as loaded (unloaded: none, the stock list)
+                if (const auto& la = strata::kernels::loop_adapter(); la.loaded()) {
+                    uint32_t omega = 0;
+                    std::memcpy(&omega, &la.cd_omega, sizeof omega);
+                    for (const auto& sw : std::initializer_list<std::pair<const char*, int64_t>>{
+                             {"loop_passes", la.num_passes}, {"loop_core_start", la.core_start},
+                             {"loop_core_end", la.core_end}, {"loop_cd_omega_bits", (int64_t) omega},
+                             {"loop_cd_ref_first", la.cd_ref_first}, {"loop_cd_rms_match", la.cd_rms_match},
+                             {"loop_vhead_tiled", la.vhead_tiled}})
+                        c.switches.emplace_back(sw.first, sw.second);
+                }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -11198,6 +11267,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
                     }
+                    const double ms_commit = ms();
                     strata::core::SessionFileIdentity id;
                     try {
                         if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
@@ -11215,6 +11285,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (!live_ok || live.empty()) { refuse("no complete session to save"); return 0; }
                         size_t bytes = 0, kept = 0;
                         double capture_ms = 0;
+                        // TALUS_SAVE_PROFILE=1: where the save went (ms per phase), one more stderr line
+                        const double ms_identity = ms();
+                        double ms_reclaim = 0, ms_checkpoints = 0, ms_flush = 0, ms_publish = 0, snap_ms[4] = {};
                         try {
                             strata::core::SessionSaveLive sl;
                             {
@@ -11244,6 +11317,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                  freed.checkpoints, freed.parked, freed.bytes);
                                 }
                             }
+                            ms_reclaim = ms();
                             auto admit = [&](uint64_t need, std::string& why) {
                                 const auto mem = strata::core::sample_host_memory();
                                 const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
@@ -11261,12 +11335,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 return 0;
                             }
                             kept = disk_checks.size();
+                            ms_checkpoints = ms();
                             const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
                             strata::core::SavedConversation meta;
                             std::vector<strata::core::SessionKvSource> sources;
                             blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
                             if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                             err)) {
+                                                                             err, snap_ms)) {
                                 refuse(err, strata::core::SessionError::io);
                                 return 0;
                             }
@@ -11274,7 +11349,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             strata::core::SessionWriteOptions wo;
                             wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
                             wo.progress = moving;
-                            wo.phase = blocking;
+                            wo.phase = [&](const char* phase, uint64_t b) {
+                                if (std::strcmp(phase, "flush") == 0) ms_flush = ms();
+                                else if (std::strcmp(phase, "publish") == 0) ms_publish = ms();
+                                blocking(phase, b);
+                            };
                             strata::core::SessionStatus st;
                             if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                                 refuse(err, st.error, st.published);
@@ -11290,6 +11369,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::fprintf(stderr, "talus serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                      "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                      path.c_str(), ms(), capture_ms);
+                        if (const char* sp = std::getenv("TALUS_SAVE_PROFILE"); sp != nullptr && sp[0] == '1')
+                            std::fprintf(stderr, "talus serve: session save profile (ms): commit %.1f, identity %.1f, reclaim %.1f, "
+                                         "checkpoint select %.1f, sync %.1f, checkpoint copy %.1f, running state %.1f, K/V sources %.1f, "
+                                         "write %.1f, flush %.1f, publish %.1f\n", ms_commit, ms_identity - ms_commit,
+                                         ms_reclaim - ms_identity, ms_checkpoints - ms_reclaim, snap_ms[0], snap_ms[1], snap_ms[2],
+                                         snap_ms[3], (ms_flush > 0 ? ms_flush : ms_publish) - capture_ms,
+                                         ms_flush > 0 ? ms_publish - ms_flush : 0.0, ms() - ms_publish);
                         std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                     } else {
                         strata::core::SavedConversation image;
@@ -12567,6 +12653,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                const double ms_commit = ms();
                 strata::core::SessionFileIdentity id;
                 try {
                     if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
@@ -12584,6 +12671,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
+                    // TALUS_SAVE_PROFILE=1: where the save went (ms per phase), one more stderr line
+                    const double ms_identity = ms();
+                    double ms_reclaim = 0, ms_checkpoints = 0, ms_flush = 0, ms_publish = 0, snap_ms[4] = {};
                     try {
                         // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
                         // checkpoint is chosen by reference, and the copies it will take (the list below and the one
@@ -12620,6 +12710,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                              freed.checkpoints, freed.parked, freed.bytes);
                             }
                         }
+                        ms_reclaim = ms();
                         auto admit = [&](uint64_t need, std::string& why) {
                             const auto mem = strata::core::sample_host_memory();
                             const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
@@ -12637,13 +12728,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
+                        ms_checkpoints = ms();
                         const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
                         strata::core::SavedConversation meta;
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
                         if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                         err)) {
+                                                                         err, snap_ms)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -12651,7 +12743,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         strata::core::SessionWriteOptions wo;
                         wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
                         wo.progress = moving;
-                        wo.phase = blocking;
+                        wo.phase = [&](const char* phase, uint64_t b) {
+                            if (std::strcmp(phase, "flush") == 0) ms_flush = ms();
+                            else if (std::strcmp(phase, "publish") == 0) ms_publish = ms();
+                            blocking(phase, b);
+                        };
                         strata::core::SessionStatus st;
                         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                             refuse(err, st.error, st.published);
@@ -12667,6 +12763,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
+                    if (const char* sp = std::getenv("TALUS_SAVE_PROFILE"); sp != nullptr && sp[0] == '1')
+                        std::fprintf(stderr, "talus serve: session save profile (ms): commit %.1f, identity %.1f, reclaim %.1f, "
+                                     "checkpoint select %.1f, sync %.1f, checkpoint copy %.1f, running state %.1f, K/V sources %.1f, "
+                                     "write %.1f, flush %.1f, publish %.1f\n", ms_commit, ms_identity - ms_commit,
+                                     ms_reclaim - ms_identity, ms_checkpoints - ms_reclaim, snap_ms[0], snap_ms[1], snap_ms[2],
+                                     snap_ms[3], (ms_flush > 0 ? ms_flush : ms_publish) - capture_ms,
+                                     ms_flush > 0 ? ms_publish - ms_flush : 0.0, ms() - ms_publish);
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
                     strata::core::SavedConversation image;
@@ -17947,11 +18050,12 @@ extern "C" int tk_qwen4exp_p4_mtp_draft(
 }
 
 // ---- qwen4exp-p4 begin: the loops' hooks for the Rust Verifier + MTP host plane (src/program/qwen4exp_p4.cpp)
+// (null with a loop adapter loaded: the Rust plane takes the coarse entry points, which run the C++ Verifier / MTP)
 extern "C" tk_qwen4exp_p4_hooks_t* tk_qwen4exp_p4_serve_hooks(tk_qwen4exp_serve_ctx_t* ctx) {
-    return ctx != nullptr ? ctx->p4 : nullptr;
+    return ctx != nullptr && !strata::kernels::loop_adapter().loaded() ? ctx->p4 : nullptr;
 }
 extern "C" tk_qwen4exp_p4_hooks_t* tk_qwen4exp_p4_gen_hooks(tk_qwen4exp_gen_ctx_t* ctx) {
-    return ctx != nullptr ? ctx->p4 : nullptr;
+    return ctx != nullptr && !strata::kernels::loop_adapter().loaded() ? ctx->p4 : nullptr;
 }
 // ---- qwen4exp-p4 end
 
@@ -17996,6 +18100,8 @@ extern "C" int tk_qwen4exp_p6_kld_eval(
 
 // ---- qwen4exp-p5 begin ----
 extern "C" int tk_qwen4exp_p5_register_hooks(tk_qwen4exp_serve_ctx_t* ctx, const tk_qwen4exp_p5_hooks_t* hooks) {
+    // a loop adapter's extra-pass QSA states exceed TK_QWEN4EXP_P5_MAX_QSA: the conversation state stays in C++
+    if (strata::kernels::loop_adapter().loaded()) return -1;
     return (ctx && ctx->p5_register) ? ctx->p5_register(hooks) : -1;
 }
 extern "C" int tk_qwen4exp_p5_layout(tk_qwen4exp_serve_ctx_t* ctx, tk_qwen4exp_p5_layout_t* out) {
