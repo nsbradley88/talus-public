@@ -1,8 +1,10 @@
 # Looped Qwen3.8-Flash-Next (`--loop-adapter`)
 
-**Status: UNTESTED.** The C++ host code passes a host-only syntax check and the Rust workspace passes
-`cargo check`. It has not been compiled for the GPU or run. Treat every output as suspect until the
-checks in [What a first GPU run must check](#what-a-first-gpu-run-must-check) pass.
+**Status: compiles for gfx1151 and runs; numerics not yet checked against a reference.** Built with
+TheRock ROCm 7.14.1 (the Talus release pins 10.2.0), engine plus `talus-cli` / `talus-server`. A first run on a
+Strix Halo box (128 GB) is in [First GPU run](#first-gpu-run): both adapters load and give coherent text, spec
+decoding is exact with the loop on, and stock output is byte-identical to v0.1.9. Which GDN value-head order is
+right (checklist item 1) is still open, so treat quality claims as unverified.
 
 This branch ports the looped recurrent-core adapter from
 [alesha-pro's Strata fork](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp) (branch
@@ -191,11 +193,51 @@ The load line prints the adapter's device MiB, including its FP32 weights and fi
 - LoopCD's thinking-token gating and outlier masking from the reference. Omega is 0 by default, so this only
   matters with `--loop-cd-omega`.
 
+## First GPU run
+
+Strix Halo (gfx1151, 128 GB), TheRock ROCm 7.14.1, UD-IQ4_XS, the shipped Flash-Next arguments with
+`--max-context 65536` (MTP `--spec 5`, suffix drafter on). Speed is decode tok/s, streaming, temperature 0, thinking
+off, `max_tokens` 700, one warm-up, median of 3; "code" is an LRU-cache module prompt, "prose" a 300-word
+explanation.
+
+| Run | Code tok/s | Prose tok/s | TTFT (s) |
+|---|---|---|---|
+| v0.1.9 (upstream build) | 68.2 | 49.9 | 0.32 / 0.26 |
+| this branch, no adapter | 68.1 | 49.8 | 0.32 / 0.26 |
+| T=2, sliderforthewin (Titus) adapter | 51.9 | 37.8 | 0.49 / 0.40 |
+| T=2, alesha adapter | 53.8 | 35.4 | 0.49 / 0.40 |
+
+For comparison, Strata's port measured 51.3 / 37.3 (Titus) and 48.2 / 36.6 (alesha) on the same box and prompts.
+
+What passed:
+
+- **Build** (item 2): clean for gfx1151; only the usual ignored-`hipError_t` warnings.
+- **Stock parity** (item 3): without `--loop-adapter`, greedy output on both bench prompts is byte-identical to the
+  upstream v0.1.9 build, at the same speed.
+- **Load** (item 4): both adapters load with `core=[16,32) coda=8 hooks=210 vheads=tiled`, 273.1 MiB on device,
+  854 tensors read, 9 DFlash bridge tensors ignored, 0 unread.
+- **Coherence** (item 5, partly): short chat and ~800-token answers are coherent for both adapters.
+- **Spec decoding** (item 6, partly): with the Titus adapter, greedy output with MTP plus suffix drafting is
+  byte-identical to a run with no drafter (`--spec 2` without `--mtp`, `--suffix-draft 0`, `TALUS_COPY=0`; the
+  native pack refuses `--spec 0`). One-token decode with the loop on runs at 21.4 tok/s.
+- **Rust bypass** (item 7, partly): the "conversation state stays in C++" line appears.
+- **Memory**: about 79.7 GB of GTT in use with an adapter loaded (77.0 GB stock) and 33 GiB `MemAvailable` (35
+  stock); the memory guard never fired.
+
+Still open:
+
+- **Value-head order** (item 1): the default (`tiled`) and `TALUS_LOOP_VHEAD_ORDER=asis` give different, equally
+  coherent text, so the order matters. It needs a check against reference logits; the engine has no logprobs for
+  `qwen4exp`, so this needs an offline reference run.
+- Prompt-path BLAS against decode logits, `STRATA_COMMIT_BATCH=0`, `--spec-split`, conversation SAVE/RESTORE, long
+  context, T>2 and ring sizes at T=8 (items 5-10).
+- TTFT is 0.49 s against Strata's 0.19 s with the loop on (and 0.32 s for stock Talus here).
+
 ## What a first GPU run must check
 
 Work through these in order. Each item includes the cheapest way to check it.
 
-1. **GDN value-head order (the biggest correctness risk).** Talus's GDN kernels map value head v to key head
+1. **GDN value-head order (the biggest correctness risk; still open).** Talus's GDN kernels map value head v to key head
    `v % HK` (tiled), as llama.cpp's v-head reorder lays out the GGUF. The adapters were trained on the HF
    checkpoint, which groups value heads by key head (`v / R`). The loader therefore reorders the LoRA rows of
    qkv's V block, z, a and b, and the input columns of `out` (`vhead_reorder` in `loop_adapter.cu`). Strata's
@@ -232,12 +274,11 @@ Work through these in order. Each item includes the cheapest way to check it.
 
 ## Effort left
 
-Expect one to three days on the GPU:
+About one to two days on the GPU:
 
-- builds and stock parity: half a day;
-- value-head order and numerics against the reference: one day;
-- spec decoding and conversation state checks: half a day;
-- performance work, which is open-ended.
+- value-head order and numerics against the reference: one day, mostly an offline reference run;
+- the remaining spec-decoding, conversation-state and long-context checks: half a day;
+- performance work (decode is at Strata's level; TTFT and the LoRA kernels are open-ended).
 
 ## Credits
 
