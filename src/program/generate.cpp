@@ -84,6 +84,7 @@
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -699,6 +700,10 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
+    /// Looped Qwen3.8-Flash-Next (strata/kernels/loop_adapter.hpp, docs/LOOPED.md).  Opt-in: none by default.
+    std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors + its sibling .json)
+    int loop_passes = 0;                   ///< --loop-passes N: core passes T (2..8; 0 = 2 with an adapter; -1 = off)
+    float loop_cd_omega = -1.0f;           ///< --loop-cd-omega F: LoopCD-Hidden weight (< 0: the checkpoint's, else 0)
 };
 
 void usage() {
@@ -845,6 +850,10 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
+                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next: the recurrent-core adapter (.safetensors, format v3, with\n"
+                 "                       its sibling .json).  UNTESTED - see docs/LOOPED.md.  One GPU, no --batch\n"
+                 "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2); off: the adapter is not loaded\n"
+                 "  --loop-cd-omega F    LoopCD-Hidden weight after the last pass (default: the checkpoint's, 0 = off)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2270,6 +2279,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
         }
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
+        else if (a == "--loop-adapter") o.loop_adapter = next("--loop-adapter");
+        else if (a == "--loop-passes") {
+            const std::string v = next("--loop-passes");
+            if (v == "off") o.loop_passes = -1;
+            else {
+                char* end = nullptr;
+                const long n = std::strtol(v.c_str(), &end, 10);
+                if (end == v.c_str() || *end != '\0' || n < 2 || n > 8) {
+                    std::fprintf(stderr, "--loop-passes: 2..8 or off, got '%s'\n", v.c_str());
+                    return 2;
+                }
+                o.loop_passes = (int) n;
+            }
+        }
+        else if (a == "--loop-cd-omega") {
+            const std::string v = next("--loop-cd-omega");
+            char* end = nullptr;
+            const float w = std::strtof(v.c_str(), &end);
+            if (end == v.c_str() || *end != '\0' || !std::isfinite(w) || w < 0.0f) {
+                std::fprintf(stderr, "--loop-cd-omega: a number >= 0, got '%s'\n", v.c_str());
+                return 2;
+            }
+            o.loop_cd_omega = w;
+        }
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -3381,6 +3414,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "talus generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+    // --loop-adapter: loaded before anything is sized (session_bytes / session_init, the prompt path's carve, the
+    // verifier's arena and the expert cache's free-memory reading all see its extra state and its weights)
+    if (!o.loop_adapter.empty() && o.loop_passes >= 0) {
+        const char* why = o.batch != 0 ? "--batch"
+                        : !o.layer_split.empty() ? "--layer-split (it runs on one GPU)"
+                        : o.peer_device >= 0 ? "--peer-device (it runs on one GPU)"
+                        : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "talus generate: --loop-adapter does not run with %s\n", why);
+            return 2;
+        }
+        std::string loop_sum, loop_err;
+        if (!strata::kernels::loop_adapter_load(o.loop_adapter, o.loop_passes > 0 ? o.loop_passes : 2, o.loop_cd_omega,
+                                                g, loop_sum, loop_err)) {
+            std::fprintf(stderr, "talus generate: --loop-adapter: %s\n", loop_err.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "talus generate: loop adapter (UNTESTED, docs/LOOPED.md): %s\n", loop_sum.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "talus generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -17947,11 +17999,12 @@ extern "C" int tk_qwen4exp_p4_mtp_draft(
 }
 
 // ---- qwen4exp-p4 begin: the loops' hooks for the Rust Verifier + MTP host plane (src/program/qwen4exp_p4.cpp)
+// (null with a loop adapter loaded: the Rust plane takes the coarse entry points, which run the C++ Verifier / MTP)
 extern "C" tk_qwen4exp_p4_hooks_t* tk_qwen4exp_p4_serve_hooks(tk_qwen4exp_serve_ctx_t* ctx) {
-    return ctx != nullptr ? ctx->p4 : nullptr;
+    return ctx != nullptr && !strata::kernels::loop_adapter().loaded() ? ctx->p4 : nullptr;
 }
 extern "C" tk_qwen4exp_p4_hooks_t* tk_qwen4exp_p4_gen_hooks(tk_qwen4exp_gen_ctx_t* ctx) {
-    return ctx != nullptr ? ctx->p4 : nullptr;
+    return ctx != nullptr && !strata::kernels::loop_adapter().loaded() ? ctx->p4 : nullptr;
 }
 // ---- qwen4exp-p4 end
 
@@ -17996,6 +18049,8 @@ extern "C" int tk_qwen4exp_p6_kld_eval(
 
 // ---- qwen4exp-p5 begin ----
 extern "C" int tk_qwen4exp_p5_register_hooks(tk_qwen4exp_serve_ctx_t* ctx, const tk_qwen4exp_p5_hooks_t* hooks) {
+    // a loop adapter's extra-pass QSA states exceed TK_QWEN4EXP_P5_MAX_QSA: the conversation state stays in C++
+    if (strata::kernels::loop_adapter().loaded()) return -1;
     return (ctx && ctx->p5_register) ? ctx->p5_register(hooks) : -1;
 }
 extern "C" int tk_qwen4exp_p5_layout(tk_qwen4exp_serve_ctx_t* ctx, tk_qwen4exp_p5_layout_t* out) {
