@@ -1,0 +1,249 @@
+# Looped Qwen3.8-Flash-Next (`--loop-adapter`)
+
+**Status: UNTESTED.** The C++ host code passes a host-only syntax check and the Rust workspace passes
+`cargo check`. It has not been compiled for the GPU or run. Treat every output as suspect until the
+checks in [What a first GPU run must check](#what-a-first-gpu-run-must-check) pass.
+
+This branch ports the looped recurrent-core adapter from
+[alesha-pro's Strata fork](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp) (branch
+`feat/looped-qwen4exp`, commit `aebf1cf`, engine 0.1.70) into Talus for Qwen3.8-Flash-Next (`qwen4exp`). The
+looped architecture comes from [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) and
+[jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next). Both projects are MIT licensed.
+
+Without `--loop-adapter` the engine runs the stock path. Every hook first checks `loop_adapter().loaded()`, and the
+stock state sizes, schedules and graphs are unchanged.
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--loop-adapter FILE` | The adapter checkpoint (`.safetensors`, format version 3). Its sibling `.json` (same stem) is read too when present. |
+| `--loop-passes N\|off` | Core passes T, 2..8. Default 2. `off` skips loading the adapter, which helps when a preset sets the path. |
+| `--loop-cd-omega F` | LoopCD-Hidden weight after the last pass. By default the checkpoint's `loop_cd_omega` is used; both published checkpoints have 0 (off). |
+
+These names match Strata's. The engine (`src/program/generate.cpp`) parses the flags. `talus-server` passes them
+through like its other engine flags (`rust/crates/talus-server/src/config.rs`, `control.rs`), and run configs pass
+them in `engine_args`.
+
+The engine refuses the adapter together with `--batch`, `--layer-split` and `--peer-device`, because it runs on
+one GPU only. `--pipeline-windows` needs a layer split, so it stays off as well.
+
+Environment knobs, for A/B runs only:
+
+- `TALUS_LOOP_VHEAD_ORDER=asis` keeps the checkpoint's GDN value-head order. The default reorders it to the GGUF's
+  order. See [open question 1](#what-a-first-gpu-run-must-check).
+- `TALUS_LOOP_BLAS=0` makes the prompt path use the fixed-order kernels for the LoRA, mixer and entry products
+  instead of hipBLAS.
+
+## Adapters
+
+Both adapters have the same v3 layout (863 FP32 tensors) and core `[16, 32)`. Only the small JSON sidecars and
+safetensors headers were read. The weights were not downloaded or loaded.
+
+| Adapter | File | Sidecar notes |
+|---|---|---|
+| [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) | `ckpt_final.safetensors` + `ckpt_final.json` | `version` 3, `arch` `qwen4_exp`. `loop_config` has core 16..32, trained `num_passes` 4, `max_passes` 8, `t_max` null, ranks 128/128, LoRA r16 with alpha 32, 8 coda layers, per-pass conditioning, and LoopCD omega 0 with ref `prev` and RMS match on. |
+| [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (merged, from jasontitus/loopedqwen-next) | `ckpt_final.safetensors` + `.json` | `version` 3. Top-level `T_max` is 9. `loop_config` has trained `num_passes` 2, `max_passes` 8, `hc_count` 4, `hidden_size` 2560 and LoopCD ref `prev`. The safetensors metadata says `format: alesha-v3`. |
+
+The loader checks the following, and any mismatch stops the engine with a message:
+
+- the version (absent or 3) and the arch (`qwen4_exp`);
+- `mode` `gated_workspace`;
+- the core range against the model;
+- `hidden_size` and `hc_count` against the GGUF's geometry;
+- every LoRA shape against the model's projections, and each GDN/QSA target against the layer's kind.
+
+It ignores the `dflash_bridges.*` tensors (Talus's Flash-Next path has no DFlash2 drafter) and reports any other tensor it did not
+read.
+
+## Design
+
+### What runs
+
+Pass 0 is the stock forward over layers `[0, core_end)`. Each extra pass p = 1..T-1 then runs the core layers
+`[core_start, core_end)` again:
+
+- The pass starts with the anchor-grounded workspace entry: a 4-stream grouped FP32 RMSNorm, then an RMS-matched
+  interpolation between the anchor and the previous pass's output, then a low-rank gate.
+- Each core layer starts with the cross-pass mixer.
+- Each core layer's projections carry that pass's pre-folded LoRA:
+  - GDN: `qkv`, `z`, `a`, `b` and `out`;
+  - QSA: `q`, `k`, `v` and `o`;
+  - the MoE router;
+  - the shared expert's gate, up and down.
+
+The coda `[core_end, n_layers)` then runs once, with LoRAs on its first 8 layers. LoopCD-Hidden runs on the last
+pass's core output when omega is not 0.
+
+The pass gates fold into the LoRA B matrices at load: `b_eff = b * (1 + pass_delta[p] + rem_delta[T-1-p]) *
+alpha/rank`. The slots are clamped to `t_max - 2` when the checkpoint has a `t_max` of 2 or more.
+
+### Where the code is
+
+| Part | File |
+|---|---|
+| Loader, kernels, schedule | `include/strata/kernels/loop_adapter.hpp`, `src/kernels/cuda/loop_adapter.cu` |
+| State slots | `src/core/session.cpp` (`session_bytes`, `session_init`), `src/core/conversation_state.cpp` (carve check) |
+| Decode / verify window | `src/core/verify.cpp`, `include/strata/core/verify.hpp` |
+| Shared expert LoRAs (verify) | `src/kernels/cuda/shared_expert.cu` |
+| Prompt path | `src/prefill/prefill.cpp` |
+| Flags, load, refusals | `src/program/generate.cpp` |
+| Rust data-plane bypass | `verify.cpp`, `mtp.cpp`, `prefill.cpp`, `src/program/qwen4exp_r2v.cpp`, `generate.cpp` |
+| hipBLAS-0.x compat | `include/strata/hip_compat/cublas_v2.h` (`cublasSgemm`) |
+
+### Schedule and state
+
+`build_loop_schedule` lists the window's steps. Each step names its physical layer, its pass, and the GDN or QSA
+state slot it uses. Without an adapter the schedule has one step per layer with the stock ordinals.
+
+Each extra pass gets its own GDN recurrent and conv state and its own QSA K/V and indexer state. These slots are
+carved after the base slots, so every existing loop over `gdn_alloc` / `qsa_alloc` also covers them:
+`session_zero`, snapshots, conversation checkpoints, parking and KV residency.
+
+The base weights, the VRAM expert cache and the RAM experts are shared by every pass.
+
+The verify window records one captured graph over the schedule:
+
+- The host's expert-pool loop gets a step-to-physical-layer map (`Verifier::step_layer`), so the expert ring
+  counts steps, not layers.
+- The commit graph replays every slot. The GDN batch is still one launch, because the slots are contiguous. The
+  QSA indexer batch goes in launches of up to 16 slots.
+
+Spec decoding stays exact by construction. The MTP drafter and the suffix drafter only propose tokens. The
+verify window computes the looped model's logits for every proposed row and commits the kept rows' state for all
+passes.
+
+### Talus's Rust data plane is bypassed when the adapter is loaded
+
+Talus normally runs parts of Flash-Next in Rust: P2 (prompt path), P3 (window recorder), P4 (verify and MTP host
+plane), R2 (prompt setup), R2V (Verifier init and MTP load) and P5 (conversation state). None of them know the
+loop's schedule.
+
+With the adapter loaded, each hook declines and the C++ body runs. Those bodies are Talus's A/B paths over the
+same kernels.
+
+P5 has a second reason to stay in C++: `TK_QWEN4EXP_P5_MAX_QSA` is 32, but T=8 needs 12 + 4×7 = 40 QSA states.
+`tk_qwen4exp_p5_register_hooks` returns -1, and the Rust side logs "conversation state stays in C++". This
+behaves like `TALUS_FN_CONV_CPP=1`, and no ABI changed.
+
+P1 (weights, expert cache, resident budget) still runs in Rust.
+
+### Talus fast paths that are off on LoRA'd layers only
+
+The verify window turns off the following fast paths, because each would bypass a LoRA hook:
+
+- `STRATA_DF_BRANCH` side streams on a layer with LoRAs;
+- the fused conv + a/b kernel when a/b have LoRAs;
+- the LFUSE shared-gate ride-along when the router has a LoRA;
+- the fused SwiGLU-q8_1 when the shared down projection has a LoRA;
+- `STRATA_FUSE_HEAD_GR` while looped.
+
+The prompt path writes R unfused at the loop's checkpoint steps, because the entry or mixer reads R before the
+next norm. It also skips the KV prefetch, which assumes layer-ordered QSA slots.
+
+All other layers keep the tuned kernels.
+
+### Memory, and how Talus budgets it
+
+The adapter loads in `generate.cpp` right after the control vector and before anything is sized. That way every
+memory decision sees it:
+
+- `session_bytes` and `session_init` count the extra slots;
+- `Prefill::bytes_needed*` and `carve` count three `T × 10240` FP32 checkpoints (R_anchor, R_mprev, R_m0);
+- the Verifier's arena counts its checkpoints and the a/b scratch;
+- `--expert-cache auto` and the resident budget (`--resident-budget-gib`, clamped against MemAvailable) measure
+  free memory after all of that.
+
+The load line prints the adapter's device MiB, including its FP32 weights and fixed scratch. Strata measured about
+268 MiB at T=2. The memory grows with:
+
+- the extra QSA K/V, 4 × (T-1) layers at `--max-context` (around 64 MiB per layer at 262K, per `session.cpp`);
+- the extra GDN state, 12 × (T-1) layers at about 3.2 MiB each;
+- the prompt chunk's checkpoints. At `--prefill auto:16384` they take 2 GiB, but the chunk planner sees them and
+  picks a smaller chunk when memory is short.
+
+### Numerics
+
+- LoRA, mixer and entry math is FP32. Training ran in bf16 (`fp32_lora_eval` false), so expect small
+  differences.
+- Decode and verify always use fixed-order kernels, so a row's result does not depend on the window size and
+  nothing BLAS-related is captured into a graph. The prompt path uses hipBLAS SGEMM from 64 rows
+  (`kLoopBlasMinTok`). Prompt and decode can therefore differ in the last bits.
+- The LoopCD reference follows the checkpoint (`prev` = the previous pass's output, `first` = pass 0's). The RMS
+  is per token over all 4 streams, as in the reference implementation. Strata used per-stream RMS and always
+  `first`.
+
+### Fixes over Strata's port
+
+- Strata's sidecar parser read only top-level keys and ignored v3's `loop_config`. Its defaults happen to match
+  the core range, but `t_max` defaulted to 3, which clamped the pass gates wrongly for T≥3. This loader reads
+  `loop_config`, then `T_max` / `t_max`, and treats null as no cap.
+- LoopCD: see Numerics above.
+- The kernels are token-tiled (8 rows per block). Strata's mixer re-read about 640 MB of weights per 8-row window.
+- Each LoRA target has its own scratch, so the shared-expert side stream cannot race the main stream.
+- GDN value-head order: see open question 1 below.
+
+### Not ported
+
+- Strata's cyclic multi-GPU itinerary.
+- DFlash2 taps and bridges (Talus's Flash-Next path has neither).
+- The vLLM plugin.
+- LoopCD's thinking-token gating and outlier masking from the reference. Omega is 0 by default, so this only
+  matters with `--loop-cd-omega`.
+
+## What a first GPU run must check
+
+Work through these in order. Each item includes the cheapest way to check it.
+
+1. **GDN value-head order (the biggest correctness risk).** Talus's GDN kernels map value head v to key head
+   `v % HK` (tiled), as llama.cpp's v-head reorder lays out the GGUF. The adapters were trained on the HF
+   checkpoint, which groups value heads by key head (`v / R`). The loader therefore reorders the LoRA rows of
+   qkv's V block, z, a and b, and the input columns of `out` (`vhead_reorder` in `loop_adapter.cu`). Strata's
+   port did not reorder.
+   - Run the same prompt with the default and with `TALUS_LOOP_VHEAD_ORDER=asis`. Compare top-1 agreement and
+     KLD against the vLLM reference plugin, or at least compare perplexity on a fixed text.
+   - Also confirm that the GGUF's q|gate row interleave for QSA `q` matches the HF `q_proj` layout (per head
+     `[q(HD), gate(HD)]`).
+2. **It builds.** Check that `loop_adapter.cu` compiles for gfx1151, that `strata_kernels` links hipBLAS, and that
+   `rocblas_sgemm` is used on hipBLAS 0.x.
+3. **Stock behaviour is unchanged.** Without `--loop-adapter`, compare greedy output and logits on a fixed prompt
+   against v0.1.9. They should be byte-identical, and tok/s should be within noise.
+4. **The adapter loads.** Check the load line: T, core `[16,32)`, `hooks=`, `vheads=tiled`, MiB, and `0 unread`
+   apart from the DFlash bridges. Run it for both adapters.
+5. **Looped greedy output is sane.** Use T=2 on a short prompt. Then compare prompt-path logits (BLAS, ≥64 rows)
+   against decode logits on the same tokens, `TALUS_LOOP_BLAS=0` versus `1`.
+6. **Spec decoding stays correct with the loop on.** Compare greedy output with `--spec 5` (MTP + suffix) against
+   `--spec 0`. It should be the same text. Also try `STRATA_COMMIT_BATCH=0` (the per-layer commit) against the
+   default, the split window (`--spec-split`) and one-token windows.
+7. **The Rust bypass works.** Confirm the "conversation state stays in C++" line appears. Confirm that conversation
+   checkpoints, parking and SAVE/RESTORE round-trip with the extra slots (the carve check in
+   `conversation_state.cpp` now allows them).
+8. **Memory.** Run `--expert-cache auto` with a long `--max-context`. Check that the printed budget includes the
+   adapter and that nothing OOMs. Watch the prompt chunk the planner picks.
+9. **Performance.** Strata measured T=2 at 51 tok/s on code on Strix Halo, against about 74 for stock Talus. Things
+   to profile:
+   - the extra 16 layers per token, which are inherent;
+   - the token-tiled LoRA kernels, which are latency-bound at decode;
+   - the C++ fallback of the Rust plane;
+   - the fast paths turned off on LoRA'd layers.
+   One possible speed-up is to batch the five GDN LoRA A-products into one launch (they share the input).
+10. **Expert ring sizes.** `flag_sets_` is now 2×160×2 entries. Check that the ring stamps (`sidx * G + grp + 1`)
+    and the device plan's skip words behave with 160 steps (T=8).
+
+## Effort left
+
+Expect one to three days on the GPU:
+
+- builds and stock parity: half a day;
+- value-head order and numerics against the reference: one day;
+- spec decoding and conversation state checks: half a day;
+- performance work, which is open-ended.
+
+## Credits
+
+- [alesha-pro/Strata `feat/looped-qwen4exp`](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp): the
+  looped adapter engine port this is based on (MIT).
+- [jasontitus/loopedqwen](https://github.com/jasontitus/loopedqwen) and
+  [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next): the looped architecture and the
+  merged adapter (MIT).
+- [Niko1221/Strata](https://github.com/Niko1221/Strata) and Talus: the engine (MIT).
