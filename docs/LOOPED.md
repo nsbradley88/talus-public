@@ -206,11 +206,17 @@ On Strix Halo (gfx1151) with the shipped Flash-Next arguments (MTP drafting and 
 - **Speculative decoding:** with the loop on, greedy output with MTP plus suffix drafting is byte-identical to a run
   with no drafter (`--spec 2` without `--mtp`, `--suffix-draft 0`, `TALUS_COPY=0`; a native pack needs
   `--spec` of at least 2).
-- **Rust bypass:** the "conversation state stays in C++" line appears and requests are served.
+- **Rust bypass and conversation state:** the "conversation state stays in C++" line appears. Multi-turn chat
+  reuses the prompt cache, an exact resend gives the same answer, and slot SAVE/RESTORE round-trips (the restored
+  conversation is reused on the next turn). A later turn read warm can differ from the same conversation read cold
+  in one go, exactly as in stock runs (the prompt is split at other points).
+- **Long context:** a ~32K-token prompt is read and answered correctly (a fact buried in it is retrieved) with the
+  loop on, within the memory guard.
+- **T=3:** both adapters load (`hooks=350`) and give coherent short and long answers.
 - **Value-head order:** checked numerically against the reference math (next section).
 
-Still open: conversation SAVE/RESTORE and prompt-cache reuse with the loop on, long context, T>2, prompt-path BLAS
-against decode logits, `STRATA_COMMIT_BATCH=0`, `--spec-split`, and the expert ring at T=8 (items 5-10 below).
+Still open: T>3, prompt-path BLAS against decode logits, `STRATA_COMMIT_BATCH=0`, `--spec-split`, the expert ring
+at T=8, `--expert-cache auto` with a long `--max-context`, and conversation parking (items 5-10 below).
 
 ## Value-head order
 
@@ -281,7 +287,7 @@ The checks behind the summary above, with the cheapest way to run each.
 6. **Spec decoding stays correct with the loop on (done for MTP + suffix drafting).** Greedy output with `--spec 5`
    matches a run with no drafter. Also try `STRATA_COMMIT_BATCH=0` (the per-layer commit) against the
    default, the split window (`--spec-split`) and one-token windows.
-7. **The Rust bypass works.** Confirm the "conversation state stays in C++" line appears. Confirm that conversation
+7. **The Rust bypass works (done, apart from parking).** Confirm the "conversation state stays in C++" line appears. Confirm that conversation
    checkpoints, parking and SAVE/RESTORE round-trip with the extra slots (the carve check in
    `conversation_state.cpp` now allows them).
 8. **Memory.** Run `--expert-cache auto` with a long `--max-context`. Check that the printed budget includes the
