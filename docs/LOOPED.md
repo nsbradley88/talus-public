@@ -306,14 +306,43 @@ What does:
 - **Fast paths that are off on LoRA'd layers** (fused GDN `ab` path, the fused swiglu-q8_1 shared expert when a down
   LoRA applies).
 
-The window graphs are captured once per width and cached (`exec_[T]`), so recapture is not the cause. Stock Talus is
-already 0.13 s slower than Strata here, so part of the gap is not the loop.
+The window graphs are captured once per width and cached (`exec_[T]`), so recapture is not the cause.
 
-Next GPU checks, about 15 minutes: run the bench with `STRATA_VERIFY_PROFILE=1` (per-stage times per request) and
-`STRATA_TRACE=1`, stock and looped. Then try `--short-read 0`, which reads the prompt through the prompt path, where
-the loop uses BLAS. If that is faster for looped, the fix is a smaller `short_read` default when an adapter is
-loaded. If the LoRA kernels dominate the 32-row windows, the fix is a batched (all five GDN A-products in one launch)
-fixed-order kernel for prompt windows.
+**Measured** (second GPU run; `STRATA_TRACE=1` per-segment times, median of 3, the 34-token chat prompt):
+
+| Run | How the prompt is read | 27-token segment | 6-token segment | Prompt total | TTFT code / prose |
+|---|---|---|---|---|---|
+| stock | verify windows, `--spec 5` | 165 ms | 55 ms | 228 ms | 0.34 / 0.27 s |
+| Titus T=2 | verify windows, `--spec 5` | 231 ms | 80 ms | 368 ms | 0.51 / 0.43 s |
+| stock | verify windows, `--spec 16 --mtp-max-t 5` | 187 ms | 55 ms | 250 ms | 0.37 / 0.29 s |
+| Titus T=2 | verify windows, `--spec 16 --mtp-max-t 5` | 268 ms | 80 ms | 400 ms | 0.56 / 0.46 s |
+| stock | prompt path, `--short-read 0` | 361 ms | 206 ms | 577 ms | 0.63 / 0.62 s |
+| Titus T=2 | prompt path, `--short-read 0` | 487 ms | 280 ms | 870 ms | 0.95 / 0.93 s |
+
+(The profiling env costs about 5 % of decode speed; the first run's numbers are the clean ones.)
+
+What this shows:
+
+- **TTFT is the prompt read.** A short prompt is read as verify windows `--spec` tokens wide, in two segments
+  (the turn checkpoint splits it at the last user turn), so 34 tokens take 8 windows.
+- **Each looped window costs 1.40-1.45x a stock one**, a little more than decode (1.31x): the 16 extra layer steps
+  (1.33x) plus the LoRA kernels, the entry and mixer, and the C++ verifier in place of Rust's R2V. The extra 140 ms
+  is this ratio applied to the stock read, not a separate fixed cost.
+- **Wider windows do not help.** A window's cost grows with its rows (each row brings its own experts), so 16-wide
+  windows are slower than 5-wide.
+- **The prompt path is worse** for short prompts in both builds (about 200 ms of fixed cost per segment).
+- **Stock Talus is already slower than Strata's looped TTFT** (0.27-0.34 s against 0.19 s). Most of the gap to
+  Strata is therefore in how Talus reads a short prompt, not in the loop.
+
+Proposed fixes, in order of payoff:
+
+1. Find out how Strata reaches 0.19 s, which is less than Talus's stock prompt read: compare its per-request
+   prompt log (tokens reused and read, read time) on the same bench. If its bench requests reuse a cached prefix
+   and Talus's do not (`0 reused` in every Talus request here), the gap is the prompt cache, not the read.
+2. Make the turn checkpoint split cheaper for short prompts: the 6-token tail costs a full extra window round
+   (55 ms stock, 80 ms looped).
+3. Shave the looped window's overhead above the 1.33x layer ratio (about 30-40 ms per prompt): batch the five GDN
+   LoRA A-products of a layer into one launch, and fuse the entry and mixer launches.
 
 ## What a first GPU run must check
 
