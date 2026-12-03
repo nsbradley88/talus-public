@@ -3,8 +3,10 @@
 **Status: compiles for gfx1151 and runs; numerics not yet checked against a reference.** Built with
 TheRock ROCm 7.14.1 (the Talus release pins 10.2.0), engine plus `talus-cli` / `talus-server`. A first run on a
 Strix Halo box (128 GB) is in [First GPU run](#first-gpu-run): both adapters load and give coherent text, spec
-decoding is exact with the loop on, and stock output is byte-identical to v0.1.9. Which GDN value-head order is
-right (checklist item 1) is still open, so treat quality claims as unverified.
+decoding is exact with the loop on, and stock output is byte-identical to v0.1.9. The GDN value-head order
+(checklist item 1) is settled offline: the default reorder matches the reference math exactly, and Strata's port
+applies the GDN LoRAs in the wrong order ([Value-head order](#value-head-order-settled)). Quality has not been
+measured against the reference model end to end.
 
 This branch ports the looped recurrent-core adapter from
 [alesha-pro's Strata fork](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp) (branch
@@ -183,7 +185,8 @@ The load line prints the adapter's device MiB, including its FP32 weights and fi
 - LoopCD: see Numerics above.
 - The kernels are token-tiled (8 rows per block). Strata's mixer re-read about 640 MB of weights per 8-row window.
 - Each LoRA target has its own scratch, so the shared-expert side stream cannot race the main stream.
-- GDN value-head order: see open question 1 below.
+- GDN value-head order: the GDN LoRAs are permuted to the GGUF's tiled head order; Strata's port leaves them in HF
+  order, which is wrong ([Value-head order](#value-head-order-settled)).
 
 ### Not ported
 
@@ -226,26 +229,104 @@ What passed:
 
 Still open:
 
-- **Value-head order** (item 1): the default (`tiled`) and `TALUS_LOOP_VHEAD_ORDER=asis` give different, equally
-  coherent text, so the order matters. It needs a check against reference logits; the engine has no logprobs for
-  `qwen4exp`, so this needs an offline reference run.
+- **Value-head order** (item 1): settled offline, see below. On the GPU, the default (`tiled`) and
+  `TALUS_LOOP_VHEAD_ORDER=asis` gave different, equally coherent text.
 - Prompt-path BLAS against decode logits, `STRATA_COMMIT_BATCH=0`, `--spec-split`, conversation SAVE/RESTORE, long
   context, T>2 and ring sizes at T=8 (items 5-10).
-- TTFT is 0.49 s against Strata's 0.19 s with the loop on (and 0.32 s for stock Talus here).
+- TTFT is 0.49 s against Strata's 0.19 s with the loop on (and 0.32 s for stock Talus here); see
+  [TTFT](#ttft).
+
+## Value-head order (settled)
+
+The adapters were trained on the Hugging Face checkpoint. There a GDN layer's 48 value heads are **grouped** by key
+head: value head `v` reads key head `v / 3`. llama.cpp's converter (`_LinearAttentionVReorderBase._reorder_v_heads`
+in `conversion/qwen.py`, which the `qwen4exp` converter inherits) stores them **tiled** in the GGUF: slot
+`t = r * 16 + k` holds HF head `k * 3 + r`, and the kernels pair value head `t` with key head `t % 16`. It permutes
+the V block of `in_proj_qkv`, `in_proj_z`, `in_proj_a` / `in_proj_b`, `A_log`, `dt_bias`, the V channels of
+`conv1d`, and the input columns of `out_proj`. A LoRA trained on HF weights therefore has to be permuted the same
+way before it is added to GGUF-order activations. `loop_adapter.cu` does this by default (`vhead_reorder`).
+
+`tools/loop_vhead_check.py --cache DIR` checks this without the full model. It fetches about 200 MB by HTTP range:
+layer 16's GDN tensors from the pinned UD-IQ4_XS GGUF, the same tensors from the BF16 checkpoint, and both adapters'
+`core_steps.0` LoRAs. Its output:
+
+| Check (layer 16) | As-is (HF order) | Tiled (converter order) |
+|---|---|---|
+| GGUF `ssm_dt.bias` vs HF `dt_bias`, max abs diff | 6.29 | 0 |
+| GGUF `ssm_a` vs `-exp(A_log)`, max abs diff | 47.2 | 8.6e-7 |
+| GGUF `ssm_alpha` / `ssm_beta` vs `in_proj_a` / `in_proj_b`, max abs diff | 0.38 / 0.45 | 0 / 0 |
+| GGUF Q8_0 `attn_gate` / V rows of `attn_qkv` / `ssm_out` columns, correlation with HF | 0.07 / 0.04 / 0.04 | 1.0000 |
+
+It then runs one GDN layer over 12 random tokens: the HF math (grouped heads, LoRA as trained) is the reference, and
+the engine's math (tiled weights, key head `v % 16`) gets the LoRA either reordered or as-is. Relative error of the
+layer output:
+
+| Adapter | LoRA's own effect | Reordered, exact weights | As-is, exact weights | Reordered, Q8_0 GGUF | As-is, Q8_0 GGUF |
+|---|---|---|---|---|---|
+| alesha | 3.20e-2 | 3.1e-15 | 3.28e-2 | 1.41e-2 | 3.58e-2 |
+| sliderforthewin | 3.20e-2 | 3.1e-15 | 3.28e-2 | 1.41e-2 | 3.58e-2 |
+
+With the reorder the layer is exact (1.41e-2 is the Q8_0 quantization error with no LoRA at all). As-is, the error
+is as large as the LoRA's whole effect on that layer. The script also confirms that `vhead_tiled()` is the
+converter's permutation. The QSA `q_proj` / `k_proj` / `v_proj` / `o_proj` (layer 19), the router and the shared
+expert (layer 16) are stored in HF order, so their LoRAs need no reorder.
+
+### Strata's port applies the GDN LoRAs in HF order
+
+In [alesha-pro/Strata](https://github.com/alesha-pro/Strata/tree/feat/looped-qwen4exp) at `aebf1cf`:
+
+- `engine/src/kernels/cuda/loop_adapter.cu:619-669` (`upload_folded_lora`) uploads `lora_a` and the gated `lora_b`
+  as stored, for every target including the GDN ones (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`,
+  `out_proj`, lines 602-606);
+- the engine's GDN kernels run in the GGUF's tiled order, for example `engine/src/kernels/cuda/native_gdn.cu:55`,
+  `fused_gdn.cu:36` and `verify_kernels.cu:272` (`q_head = head % h_k`);
+- `docs/GDN_CONTRACT.md:10` says so itself: value head `vh` uses key head `vh % HK`, "NOT `vh / 3`; FLA groups the
+  other way, an adapter is needed".
+
+So in Strata's port, the LoRA rows of 46 of the 48 value heads (all but heads 0 and 47, the permutation's only
+fixed points) land on the wrong head in every GDN layer of the core and coda. The
+`out_proj` columns are permuted the same way. The fix is the one in this branch: permute the B rows of the V-headed
+targets and the A columns of `out_proj` with the converter's permutation at load time. Strata's measured quality
+(and the vLLM plugin's, which runs HF order and is unaffected) should be compared after that fix.
+
+## TTFT
+
+Both TTFT figures (0.32 s stock, 0.49 s looped) are for prompts of about 40-60 tokens. Talus reads a prompt segment
+of at most `--short-read` tokens (default 64) through **verify windows** (`read_windows` in `generate.cpp`; the Rust
+host picks it in `qwen4exp/engine.rs` when `to - at <= short_read`), not through the prompt path. The looped prompt
+path's choices (BLAS from 64 rows, the Rust P2 prompt path turned off) therefore do not apply to the bench prompts.
+What does:
+
+- **The C++ verifier instead of Rust's.** With the adapter, the Rust R2V hooks decline and every window, including
+  the prompt windows, runs the C++ `record_window` graph.
+- **64 layer steps instead of 48** per window (+33 %), plus the workspace entry and the cross-pass mixer.
+- **The LoRA kernels on 32-row windows.** Verify windows always use the fixed-order token-tiled LoRA kernels (no
+  BLAS), so decode stays bit-identical across window widths. They are cheap at decode widths (≤8 rows) but scale
+  with rows, and a prompt window is 32 rows.
+- **Fast paths that are off on LoRA'd layers** (fused GDN `ab` path, the fused swiglu-q8_1 shared expert when a down
+  LoRA applies).
+
+The window graphs are captured once per width and cached (`exec_[T]`), so recapture is not the cause. Stock Talus is
+already 0.13 s slower than Strata here, so part of the gap is not the loop.
+
+Next GPU checks, about 15 minutes: run the bench with `STRATA_VERIFY_PROFILE=1` (per-stage times per request) and
+`STRATA_TRACE=1`, stock and looped. Then try `--short-read 0`, which reads the prompt through the prompt path, where
+the loop uses BLAS. If that is faster for looped, the fix is a smaller `short_read` default when an adapter is
+loaded. If the LoRA kernels dominate the 32-row windows, the fix is a batched (all five GDN A-products in one launch)
+fixed-order kernel for prompt windows.
 
 ## What a first GPU run must check
 
 Work through these in order. Each item includes the cheapest way to check it.
 
-1. **GDN value-head order (the biggest correctness risk; still open).** Talus's GDN kernels map value head v to key head
+1. **GDN value-head order (settled offline; see [Value-head order](#value-head-order-settled)).** Talus's GDN kernels map value head v to key head
    `v % HK` (tiled), as llama.cpp's v-head reorder lays out the GGUF. The adapters were trained on the HF
    checkpoint, which groups value heads by key head (`v / R`). The loader therefore reorders the LoRA rows of
    qkv's V block, z, a and b, and the input columns of `out` (`vhead_reorder` in `loop_adapter.cu`). Strata's
    port did not reorder.
-   - Run the same prompt with the default and with `TALUS_LOOP_VHEAD_ORDER=asis`. Compare top-1 agreement and
-     KLD against the vLLM reference plugin, or at least compare perplexity on a fixed text.
-   - Also confirm that the GGUF's q|gate row interleave for QSA `q` matches the HF `q_proj` layout (per head
-     `[q(HD), gate(HD)]`).
+   - Done: `tools/loop_vhead_check.py` shows the reorder is exact on layer 16 and as-is is not. The QSA projections,
+     the router and the shared expert are in HF order in the GGUF (no reorder needed).
+   - Still worth doing: an end-to-end comparison against the vLLM reference plugin (top-1 agreement, KLD).
 2. **It builds.** Check that `loop_adapter.cu` compiles for gfx1151, that `strata_kernels` links hipBLAS, and that
    `rocblas_sgemm` is used on hipBLAS 0.x.
 3. **Stock behaviour is unchanged.** Without `--loop-adapter`, compare greedy output and logits on a fixed prompt
@@ -276,7 +357,8 @@ Work through these in order. Each item includes the cheapest way to check it.
 
 About one to two days on the GPU:
 
-- value-head order and numerics against the reference: one day, mostly an offline reference run;
+- an end-to-end check against a reference (vLLM plugin or a quality eval): half a day to a day;
+- TTFT: the 15-minute profile in [TTFT](#ttft), then a fix;
 - the remaining spec-decoding, conversation-state and long-context checks: half a day;
 - performance work (decode is at Strata's level; TTFT and the LoRA kernels are open-ended).
 
