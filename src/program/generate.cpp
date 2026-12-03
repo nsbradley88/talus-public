@@ -851,7 +851,7 @@ void usage() {
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
                  "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next: the recurrent-core adapter (.safetensors, format v3, with\n"
-                 "                       its sibling .json).  UNTESTED - see docs/LOOPED.md.  One GPU, no --batch\n"
+                 "                       its sibling .json).  Experimental - see docs/LOOPED.md.  One GPU, no --batch\n"
                  "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2); off: the adapter is not loaded\n"
                  "  --loop-cd-omega F    LoopCD-Hidden weight after the last pass (default: the checkpoint's, 0 = off)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
@@ -3432,7 +3432,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "talus generate: --loop-adapter: %s\n", loop_err.c_str());
             return 2;
         }
-        std::fprintf(stderr, "talus generate: loop adapter (UNTESTED, docs/LOOPED.md): %s\n", loop_sum.c_str());
+        std::fprintf(stderr, "talus generate: loop adapter (experimental, docs/LOOPED.md): %s\n", loop_sum.c_str());
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "talus generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
