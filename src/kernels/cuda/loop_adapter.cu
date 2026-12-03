@@ -588,8 +588,8 @@ void target_dims(const core::ModelGeometry& g, LoopTarget t, int64_t& in, int64_
 // (v = k * R + r, R = HV / HK; HF / vLLM repeat_interleave the q/k heads), while the GGUF this engine reads holds them
 // TILED (v = r * HK + k: the GDN kernels take value head v's key head as v % HK, llama.cpp's v-head reorder).  The
 // LoRAs that touch value heads follow the GGUF: the V block of qkv's rows, z's rows, a's / b's rows, and out's input
-// columns.  TALUS_LOOP_VHEAD_ORDER=asis keeps the checkpoint's order (what Strata's port did) - a first GPU run
-// compares the two (docs/LOOPED.md).
+// columns.  TALUS_LOOP_VHEAD_ORDER=asis keeps the checkpoint's order (what Strata's port did, which is wrong:
+// tools/loop_vhead_check.py, docs/LOOPED.md "Value-head order").
 bool vhead_tile_on() {
     static const bool v = [] {
         const char* e = std::getenv("TALUS_LOOP_VHEAD_ORDER");
