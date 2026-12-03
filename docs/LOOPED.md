@@ -101,6 +101,13 @@ Each extra pass gets its own GDN recurrent and conv state and its own QSA K/V an
 carved after the base slots, so every existing loop over `gdn_alloc` / `qsa_alloc` also covers them:
 `session_zero`, snapshots, conversation checkpoints, parking and KV residency.
 
+A slot SAVE file holds the extra passes' state too, so it is bound to the loop: with an adapter loaded, the adapter
+file and its sidecar are model inputs of the session fingerprint, and T, the core range, `cd_omega`, the LoopCD
+reference and RMS match and the value-head order are config switches. A file saved under another adapter, other
+loop settings or no adapter is refused on RESTORE (files written before this binding are refused as well). Without
+an adapter nothing is added, so stock fingerprints are unchanged. `TALUS_SAVE_PROFILE=1` logs where a save on this
+(C++) path spends its time.
+
 The base weights, the VRAM expert cache and the RAM experts are shared by every pass.
 
 The verify window records one captured graph over the schedule:
@@ -208,7 +215,8 @@ On Strix Halo (gfx1151) with the shipped Flash-Next arguments (MTP drafting and 
   `--spec` of at least 2).
 - **Rust bypass and conversation state:** the "conversation state stays in C++" line appears. Multi-turn chat
   reuses the prompt cache, an exact resend gives the same answer, and slot SAVE/RESTORE round-trips (the restored
-  conversation is reused on the next turn). A later turn read warm can differ from the same conversation read cold
+  conversation is reused on the next turn and matches a cold read), and a file from another loop setup is refused.
+  A later turn read warm can differ from the same conversation read cold
   in one go, exactly as in stock runs (the prompt is split at other points).
 - **Long context:** a ~32K-token prompt is read and answered correctly (a fact buried in it is retrieved) with the
   loop on, within the memory guard.
