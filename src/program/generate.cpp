@@ -11267,6 +11267,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::printf("ERR %s\n", err.c_str());
                         return -1;
                     }
+                    const double ms_commit = ms();
                     strata::core::SessionFileIdentity id;
                     try {
                         if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
@@ -11284,6 +11285,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (!live_ok || live.empty()) { refuse("no complete session to save"); return 0; }
                         size_t bytes = 0, kept = 0;
                         double capture_ms = 0;
+                        // TALUS_SAVE_PROFILE=1: where the save went (ms per phase), one more stderr line
+                        const double ms_identity = ms();
+                        double ms_reclaim = 0, ms_checkpoints = 0, ms_flush = 0, ms_publish = 0, snap_ms[4] = {};
                         try {
                             strata::core::SessionSaveLive sl;
                             {
@@ -11313,6 +11317,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                  freed.checkpoints, freed.parked, freed.bytes);
                                 }
                             }
+                            ms_reclaim = ms();
                             auto admit = [&](uint64_t need, std::string& why) {
                                 const auto mem = strata::core::sample_host_memory();
                                 const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
@@ -11330,12 +11335,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 return 0;
                             }
                             kept = disk_checks.size();
+                            ms_checkpoints = ms();
                             const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
                             strata::core::SavedConversation meta;
                             std::vector<strata::core::SessionKvSource> sources;
                             blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
                             if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                             err)) {
+                                                                             err, snap_ms)) {
                                 refuse(err, strata::core::SessionError::io);
                                 return 0;
                             }
@@ -11343,7 +11349,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             strata::core::SessionWriteOptions wo;
                             wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
                             wo.progress = moving;
-                            wo.phase = blocking;
+                            wo.phase = [&](const char* phase, uint64_t b) {
+                                if (std::strcmp(phase, "flush") == 0) ms_flush = ms();
+                                else if (std::strcmp(phase, "publish") == 0) ms_publish = ms();
+                                blocking(phase, b);
+                            };
                             strata::core::SessionStatus st;
                             if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                                 refuse(err, st.error, st.published);
@@ -11359,6 +11369,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::fprintf(stderr, "talus serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                      "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                      path.c_str(), ms(), capture_ms);
+                        if (const char* sp = std::getenv("TALUS_SAVE_PROFILE"); sp != nullptr && sp[0] == '1')
+                            std::fprintf(stderr, "talus serve: session save profile (ms): commit %.1f, identity %.1f, reclaim %.1f, "
+                                         "checkpoint select %.1f, sync %.1f, checkpoint copy %.1f, running state %.1f, K/V sources %.1f, "
+                                         "write %.1f, flush %.1f, publish %.1f\n", ms_commit, ms_identity - ms_commit,
+                                         ms_reclaim - ms_identity, ms_checkpoints - ms_reclaim, snap_ms[0], snap_ms[1], snap_ms[2],
+                                         snap_ms[3], (ms_flush > 0 ? ms_flush : ms_publish) - capture_ms,
+                                         ms_flush > 0 ? ms_publish - ms_flush : 0.0, ms() - ms_publish);
                         std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                     } else {
                         strata::core::SavedConversation image;
@@ -12636,6 +12653,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+                const double ms_commit = ms();
                 strata::core::SessionFileIdentity id;
                 try {
                     if (!session_identity(id, err, [&] { blocking("fingerprint", 2u << 20); })) {
@@ -12653,6 +12671,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!live_ok || live.empty()) { refuse("no complete session to save"); continue; }
                     size_t bytes = 0, kept = 0;
                     double capture_ms = 0;
+                    // TALUS_SAVE_PROFILE=1: where the save went (ms per phase), one more stderr line
+                    const double ms_identity = ms();
+                    double ms_reclaim = 0, ms_checkpoints = 0, ms_flush = 0, ms_publish = 0, snap_ms[4] = {};
                     try {
                         // RAM PREFLIGHT for the save (not a reservation), BEFORE anything is copied: the deepest
                         // checkpoint is chosen by reference, and the copies it will take (the list below and the one
@@ -12689,6 +12710,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                              freed.checkpoints, freed.parked, freed.bytes);
                             }
                         }
+                        ms_reclaim = ms();
                         auto admit = [&](uint64_t need, std::string& why) {
                             const auto mem = strata::core::sample_host_memory();
                             const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
@@ -12706,13 +12728,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             continue;
                         }
                         kept = disk_checks.size();
+                        ms_checkpoints = ms();
                         const strata::core::ConversationView view{live, live_imgs, disk_checks, cvec_cached};
                         strata::core::SavedConversation meta;
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
                         if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
-                                                                         err)) {
+                                                                         err, snap_ms)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -12720,7 +12743,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         strata::core::SessionWriteOptions wo;
                         wo.min_free_bytes = (uint64_t) o.session_min_free_mib << 20;
                         wo.progress = moving;
-                        wo.phase = blocking;
+                        wo.phase = [&](const char* phase, uint64_t b) {
+                            if (std::strcmp(phase, "flush") == 0) ms_flush = ms();
+                            else if (std::strcmp(phase, "publish") == 0) ms_publish = ms();
+                            blocking(phase, b);
+                        };
                         strata::core::SessionStatus st;
                         if (!strata::core::session_file_write(path, meta, sources, id, bytes, err, wo, &st)) {
                             refuse(err, st.error, st.published);
@@ -12736,6 +12763,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus serve: session saved %zu tokens, %zu of %zu checkpoints, %zu bytes to %s "
                                  "in %.1f ms (state %.1f ms)\n", live.size(), kept, checks.size(), bytes,
                                  path.c_str(), ms(), capture_ms);
+                    if (const char* sp = std::getenv("TALUS_SAVE_PROFILE"); sp != nullptr && sp[0] == '1')
+                        std::fprintf(stderr, "talus serve: session save profile (ms): commit %.1f, identity %.1f, reclaim %.1f, "
+                                     "checkpoint select %.1f, sync %.1f, checkpoint copy %.1f, running state %.1f, K/V sources %.1f, "
+                                     "write %.1f, flush %.1f, publish %.1f\n", ms_commit, ms_identity - ms_commit,
+                                     ms_reclaim - ms_identity, ms_checkpoints - ms_reclaim, snap_ms[0], snap_ms[1], snap_ms[2],
+                                     snap_ms[3], (ms_flush > 0 ? ms_flush : ms_publish) - capture_ms,
+                                     ms_flush > 0 ? ms_publish - ms_flush : 0.0, ms() - ms_publish);
                     std::printf("SAVED %zu %zu %.1f\n", live.size(), bytes, ms());
                 } else {
                     strata::core::SavedConversation image;

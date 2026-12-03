@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <limits>
 
 namespace strata::core {
@@ -302,20 +303,31 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
-                                   const QsaState& draft, std::string& error) {
+                                   const QsaState& draft, std::string& error, double* times) {
+    auto t = std::chrono::steady_clock::now();
+    auto lap = [&](int i) {
+        if (!times) return;
+        const auto now = std::chrono::steady_clock::now();
+        times[i] = std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+    };
     if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    lap(0);
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
     captured.live.ids = view.ids; captured.live.imgs = view.images;
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    lap(1);
     if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    lap(2);
     const int64_t upto = (int64_t) view.ids.size();
     const size_t layers = owned_qsa(ss);
     std::vector<SessionKvSource> out(layers + 1);
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_source(out[j], owned(ss, j), g, upto, true, error)) return false;
     if (!conversation_kv_source(out.back(), draft, g, upto, false, error)) return false;
+    lap(3);
     meta = std::move(captured);
     sources = std::move(out);
     return true;
