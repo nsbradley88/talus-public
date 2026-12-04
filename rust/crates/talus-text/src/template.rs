@@ -387,7 +387,14 @@ pub struct ChatTemplate {
     pub stripped_source: String,
     pub glm_tools: bool,
     pub caps: HashMap<String, bool>,
+    /// The `reasoning_effort` values the template accepts, probed at load time; `None` when it accepts
+    /// every value on the ladder (or none renders at all). See [`ChatTemplate::effort_for`].
+    pub efforts: Option<Vec<String>>,
 }
+
+/// Reasoning efforts from least to most thinking; an effort the template rejects is moved to its nearest
+/// accepted neighbour on this ladder (ties go up: Qwen4's `medium` becomes `high`).
+const EFFORT_LADDER: &[&str] = &["low", "medium", "high", "xhigh"];
 
 impl ChatTemplate {
     /// Load a [`ChatTemplate`] from a `.jinja` file path.
@@ -412,9 +419,56 @@ impl ChatTemplate {
             stripped_source,
             glm_tools,
             caps: HashMap::new(),
+            efforts: None,
         };
         tpl.caps = tpl.detect_caps();
+        tpl.efforts = tpl.detect_efforts();
         Ok(tpl)
+    }
+
+    /// Which ladder efforts render: some templates raise on an effort they don't know (Qwen4-35B-A3B accepts
+    /// xhigh, high, low and off, not medium).
+    fn detect_efforts(&self) -> Option<Vec<String>> {
+        let user = [json!({"role": "user", "content": "strata_caps_user"})];
+        let ok: Vec<String> = EFFORT_LADDER
+            .iter()
+            .filter(|e| {
+                let mut kw = Map::new();
+                kw.insert("reasoning_effort".to_string(), Value::String(e.to_string()));
+                self.render_fuel(&user, None, true, Some(&kw), CAPS_TEMPLATE_FUEL)
+                    .is_ok()
+            })
+            .map(|e| e.to_string())
+            .collect();
+        if ok.is_empty() || ok.len() == EFFORT_LADDER.len() {
+            None
+        } else {
+            Some(ok)
+        }
+    }
+
+    /// The effort to render for a requested one: itself when the template accepts it (or isn't restricted, or
+    /// it's off the ladder), else the nearest accepted ladder effort, the higher one on a tie.
+    pub fn effort_for<'a>(&'a self, requested: &'a str) -> &'a str {
+        let Some(ok) = self.efforts.as_ref() else {
+            return requested;
+        };
+        let Some(want) = EFFORT_LADDER.iter().position(|e| *e == requested) else {
+            return requested;
+        };
+        if ok.iter().any(|e| e == requested) {
+            return requested;
+        }
+        ok.iter()
+            .filter_map(|e| {
+                EFFORT_LADDER
+                    .iter()
+                    .position(|l| l == e)
+                    .map(|i| (i.abs_diff(want), std::cmp::Reverse(i), e))
+            })
+            .min()
+            .map(|(_, _, e)| e.as_str())
+            .unwrap_or(requested)
     }
 
     fn build_env() -> Environment<'static> {
@@ -471,6 +525,12 @@ impl ChatTemplate {
         if let Some(extra) = kwargs {
             for (k, v) in extra {
                 ctx.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(Value::String(eff)) = ctx.get("reasoning_effort") {
+            let mapped = self.effort_for(eff).to_string();
+            if mapped != *eff {
+                ctx.insert("reasoning_effort".to_string(), Value::String(mapped));
             }
         }
         ctx.insert(
