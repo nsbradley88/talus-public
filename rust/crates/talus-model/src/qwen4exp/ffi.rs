@@ -688,7 +688,9 @@ impl Qwen4ExpKernels {
                 }
                 {
                     type FnShape = unsafe extern "C" fn() -> c_int;
-                    let shape = load_sym::<FnShape>(handle, "tk_qwen4exp_compiled_shape").map(|f| f()).unwrap_or(0);
+                    let shape = load_sym::<FnShape>(handle, "tk_qwen4exp_compiled_shape")
+                        .map(|f| f())
+                        .unwrap_or(0);
                     let _ = dlerror();
                     COMPILED_SHAPE.store(shape, Ordering::Relaxed);
                 }

@@ -238,7 +238,12 @@ impl Tokenizer {
                 if token_type[i] == 3
                     && matches!(
                         t.as_str(),
-                        "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "<tool_response>" | "</tool_response>"
+                        "<think>"
+                            | "</think>"
+                            | "<tool_call>"
+                            | "</tool_call>"
+                            | "<tool_response>"
+                            | "</tool_response>"
                     )
                 {
                     token_type[i] = 4;
