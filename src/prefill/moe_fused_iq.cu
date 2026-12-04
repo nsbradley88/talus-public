@@ -19,6 +19,7 @@
 // to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
+#include "strata/arch/qwen4exp_caps.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_w16.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1169,6 +1170,9 @@ int pick_ww(int64_t n, int n_expert) {
 }  // namespace
 
 bool native_supported(int gu_type, int d_type) {
+    // the kernels below are written for Flash-Next's expert (gate/up K = 2560, down K = 640, GU_ROWS_K / D_ROWS_K and
+    // the 1280 / 2560 row counts): another compiled shape (Qwen4-35B-A3B) keeps the MMQ / tp_moe prompt path
+    if (strata::arch::qwen4exp::kShape != 0) return false;
     static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
