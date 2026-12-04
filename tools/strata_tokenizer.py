@@ -99,6 +99,7 @@ PRE_PATTERNS = {
     "glm4": (GLM4_PATTERN,),
     "glm5": (GLM4_PATTERN,),
 }
+QWEN4_TAGS = {"<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"}
 IGNORE_MERGES = {"glm4", "glm5", "qwen4"}   # qwen4: llama.cpp sets ignore_merges for it (src/llama-vocab.cpp)
 
 
@@ -178,9 +179,16 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tokens = list(md["tokenizer.ggml.tokens"])
+        types = list(md.get("tokenizer.ggml.token_type") or []) or None
+        if types and md.get("tokenizer.ggml.pre") == "qwen4":
+            # Qwen4-35B-A3B's GGUF marks the reasoning and tool tags CONTROL (3); Flash-Next's (the same vocabulary)
+            # marks them USER_DEFINED (4).  The server drops CONTROL tokens from what it detokenizes, so it would
+            # never see </think> or <tool_call>: they are written as USER_DEFINED, as Flash-Next has them.
+            for i, t in enumerate(tokens):
+                if t in QWEN4_TAGS and types[i] == 3:
+                    types[i] = 4
+        return cls(tokens, list(md["tokenizer.ggml.merges"]), types, md.get("tokenizer.ggml.pre", "qwen35"), special)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:

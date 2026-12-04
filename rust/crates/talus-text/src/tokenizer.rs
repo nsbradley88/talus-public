@@ -230,6 +230,21 @@ impl Tokenizer {
         if token_type.len() < tokens.len() {
             token_type.resize(tokens.len(), 1);
         }
+        // Qwen4-35B-A3B (`qwen4`): its GGUF marks the reasoning and tool tags CONTROL; Flash-Next's (the same
+        // vocabulary) marks them USER_DEFINED.  Detokenizing skips CONTROL tokens, so the think / tool-call parsers
+        // would never see `</think>` or `<tool_call>`: they are USER_DEFINED here, as Flash-Next has them.
+        if pre == "qwen4" {
+            for (i, t) in tokens.iter().enumerate() {
+                if token_type[i] == 3
+                    && matches!(
+                        t.as_str(),
+                        "<think>" | "</think>" | "<tool_call>" | "</tool_call>" | "<tool_response>" | "</tool_response>"
+                    )
+                {
+                    token_type[i] = 4;
+                }
+            }
+        }
 
         let add_bos_token = special_ids
             .get("add_bos")
