@@ -93,12 +93,13 @@ GLM4_PATTERN = (
 # GGUF `tokenizer.ggml.pre` -> the regex stages (each stage splits the previous stage's pieces)
 PRE_PATTERNS = {
     "qwen35": (QWEN35_PATTERN,),
+    "qwen4": (QWEN35_PATTERN,),   # llama.cpp maps tokenizer.ggml.pre "qwen4" to LLAMA_VOCAB_PRE_TYPE_QWEN35
     "qwen2": (LAGUNA_PATTERNS[1],),
     "laguna": LAGUNA_PATTERNS,
     "glm4": (GLM4_PATTERN,),
     "glm5": (GLM4_PATTERN,),
 }
-IGNORE_MERGES = {"glm4", "glm5"}
+IGNORE_MERGES = {"glm4", "glm5", "qwen4"}   # qwen4: llama.cpp sets ignore_merges for it (src/llama-vocab.cpp)
 
 
 class Tokenizer:

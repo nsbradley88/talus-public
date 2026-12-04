@@ -62,7 +62,8 @@ pub const GPT2_PATTERN: &str =
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
-        "qwen35" | "default" | "" => Ok(&[QWEN35_PATTERN]),
+        // llama.cpp maps "qwen4" (Qwen4-35B-A3B) to the same pre-tokenizer as "qwen35"
+        "qwen35" | "qwen4" | "default" | "" => Ok(&[QWEN35_PATTERN]),
         "laguna" => Ok(&LAGUNA_PATTERNS),
         "qwen2" => Ok(&[QWEN2_PATTERN]),
         "glm4" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
@@ -600,6 +601,13 @@ impl Tokenizer {
         }
         if piece.len() == 1 {
             return self.vocab.get(&mapped).copied().into_iter().collect();
+        }
+        // ignore_merges (llama.cpp `vocab.get_ignore_merges()`): a pre-token piece that is itself a vocabulary token
+        // is that token, without running BPE.  `qwen4` (Qwen4-35B-A3B) is qwen35's split rule with this on.
+        if self.pre == "qwen4" {
+            if let Some(&id) = self.vocab.get(&mapped) {
+                return vec![id];
+            }
         }
         if let Ok(cache) = self.bpe_cache.read() {
             if let Some(hit) = cache.map.get(&mapped) {
