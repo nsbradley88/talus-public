@@ -220,6 +220,8 @@ int tk_qwen4exp_serve_set_images(tk_qwen4exp_serve_ctx_t* ctx, const int32_t* mr
 int tk_qwen4exp_serve_vision_info(tk_qwen4exp_serve_ctx_t* ctx, int64_t* out4);
 
 // Trigger an immediate asynchronous stop of the active request (callable from any thread).
+/// The qwen4exp shape the kernels are compiled for: 0 = Qwen3.8-Flash-Next, 1 = Qwen4-35B-A3B.
+int tk_qwen4exp_compiled_shape(void);
 void tk_qwen4exp_request_stop(void);
 
 // Fine-grained C-ABI primitives for the pure-Rust --serve loop:

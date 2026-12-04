@@ -3,6 +3,16 @@
 use core::ffi::{c_char, c_double, c_float, c_int, c_void};
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The qwen4exp shape the loaded `libtalus_kernels.so` is compiled for (`tk_qwen4exp_compiled_shape`): 0 =
+/// Qwen3.8-Flash-Next, 1 = Qwen4-35B-A3B, -1 = not loaded yet (or a library without the symbol, which is shape 0).
+static COMPILED_SHAPE: AtomicI32 = AtomicI32::new(-1);
+
+/// The loaded library's qwen4exp shape (0 until a library is loaded or when it predates the symbol).
+pub fn compiled_shape() -> i32 {
+    COMPILED_SHAPE.load(Ordering::Relaxed).max(0)
+}
 
 #[repr(C)]
 pub struct TkQwen4ExpServeCtx {
@@ -675,6 +685,12 @@ impl Qwen4ExpKernels {
                         last_err = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
                     }
                     continue;
+                }
+                {
+                    type FnShape = unsafe extern "C" fn() -> c_int;
+                    let shape = load_sym::<FnShape>(handle, "tk_qwen4exp_compiled_shape").map(|f| f()).unwrap_or(0);
+                    let _ = dlerror();
+                    COMPILED_SHAPE.store(shape, Ordering::Relaxed);
                 }
                 let res = (|| -> Result<Self, String> {
                     Ok(Self {
