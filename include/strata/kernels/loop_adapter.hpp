@@ -1,4 +1,4 @@
-// include/strata/kernels/loop_adapter.hpp - Looped Qwen3.8-Flash-Next (qwen4exp) recurrent-core adapter.
+// include/strata/kernels/loop_adapter.hpp - Looped qwen4exp (Qwen3.8-Flash-Next, Qwen4-35B-A3B) recurrent-core adapter.
 //
 // Ported from alesha-pro's Strata fork (branch feat/looped-qwen4exp, engine 0.1.70; MIT), itself based on
 // jasontitus/loopedqwen (MIT).  See docs/LOOPED.md.
@@ -11,6 +11,8 @@
 //     (FP32 grouped RMSNorm + RMS-matched interpolation + a low-rank gate) and mixed before every core layer by a
 //     4-stream cross-pass mixer, with pre-folded per-pass LoRAs on the core layers' projections;
 //   * the coda [core_end, n_layers) runs once, with LoRAs on its first `coda_lora_layers` layers.
+// T = 1 is the reference's matched control ("T=1 (coda on)", loopedqwen-next's control_t1): one pass, no entry or
+// mixer, the core layers carry the pass-slot-0 LoRAs (pass_delta[0] + rem_delta[0]) and the coda its LoRAs.
 // Each extra pass has its own GDN recurrent state and QSA K/V state (extra session slots); the base weights, the
 // expert cache and the RAM experts are shared by every pass.
 #pragma once
@@ -67,7 +69,7 @@ struct LoopStep {
 
 struct LoopAdapter {
     bool is_loaded = false;
-    int num_passes = 1;            ///< T (1 = off, 2+ = looped)
+    int num_passes = 1;            ///< T (1 = one pass with the core + coda LoRAs, 2+ = looped)
     int core_start = 16;           ///< inclusive
     int core_end = 32;             ///< exclusive
     int coda_lora_layers = 8;      ///< layers [core_end, core_end + coda_lora_layers)
@@ -91,7 +93,8 @@ struct LoopAdapter {
     std::string sidecar_path;      ///< the sidecar `<stem>.json` read at load ("" when there was none)
     bool vhead_tiled = true;       ///< the GDN LoRAs' value heads reordered to the GGUF's tiled order (TALUS_LOOP_VHEAD_ORDER)
 
-    bool loaded() const { return is_loaded && num_passes >= 2; }
+    bool loaded() const { return is_loaded && num_passes >= 1; }
+    bool looped() const { return loaded() && num_passes >= 2; }   ///< extra core passes run (T >= 2)
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
     bool in_core(int64_t layer) const { return layer >= core_start && layer < core_end; }

@@ -700,9 +700,9 @@ struct Options {
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
-    /// Looped Qwen3.8-Flash-Next (strata/kernels/loop_adapter.hpp, docs/LOOPED.md).  Opt-in: none by default.
+    /// Looped qwen4exp (strata/kernels/loop_adapter.hpp, docs/LOOPED.md).  Opt-in: none by default.
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors + its sibling .json)
-    int loop_passes = 0;                   ///< --loop-passes N: core passes T (2..8; 0 = 2 with an adapter; -1 = off)
+    int loop_passes = 0;                   ///< --loop-passes N: core passes T (1..8; 0 = 2 with an adapter; -1 = off)
     float loop_cd_omega = -1.0f;           ///< --loop-cd-omega F: LoopCD-Hidden weight (< 0: the checkpoint's, else 0)
 };
 
@@ -850,9 +850,10 @@ void usage() {
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
                  "  --cvec-mode add|project  h += s v (default) or h -= s (h.v) v with v unit\n"
                  "  --cvec-dir per-layer|single:L  each layer's own direction (default) or layer L's everywhere (project)\n"
-                 "  --loop-adapter FILE  Looped Qwen3.8-Flash-Next: the recurrent-core adapter (.safetensors, format v3, with\n"
+                 "  --loop-adapter FILE  Looped qwen4exp (Flash-Next, Qwen4-35B-A3B): the recurrent-core adapter (.safetensors, v3, with\n"
                  "                       its sibling .json).  Experimental - see docs/LOOPED.md.  One GPU, no --batch\n"
-                 "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2); off: the adapter is not loaded\n"
+                 "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2; 1: one pass with the core and coda\n"
+                 "                       LoRAs, the reference's T=1 control); off: the adapter is not loaded\n"
                  "  --loop-cd-omega F    LoopCD-Hidden weight after the last pass (default: the checkpoint's, 0 = off)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
@@ -2286,8 +2287,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             else {
                 char* end = nullptr;
                 const long n = std::strtol(v.c_str(), &end, 10);
-                if (end == v.c_str() || *end != '\0' || n < 2 || n > 8) {
-                    std::fprintf(stderr, "--loop-passes: 2..8 or off, got '%s'\n", v.c_str());
+                if (end == v.c_str() || *end != '\0' || n < 1 || n > 8) {
+                    std::fprintf(stderr, "--loop-passes: 1..8 or off, got '%s'\n", v.c_str());
                     return 2;
                 }
                 o.loop_passes = (int) n;

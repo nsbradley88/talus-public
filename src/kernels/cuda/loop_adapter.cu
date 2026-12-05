@@ -1,4 +1,4 @@
-// src/kernels/cuda/loop_adapter.cu - Looped Qwen3.8-Flash-Next (qwen4exp) adapter: the checkpoint loader, the
+// src/kernels/cuda/loop_adapter.cu - Looped qwen4exp (Flash-Next, Qwen4-35B-A3B) adapter: the checkpoint loader, the
 // execution schedule and the device kernels.  See include/strata/kernels/loop_adapter.hpp and docs/LOOPED.md.
 //
 // Ported from alesha-pro/Strata (feat/looped-qwen4exp, src/kernels/cuda/loop_adapter.cu; MIT).  Talus changes:
@@ -746,7 +746,8 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
         seen.insert(name);
         return &it->second;
     };
-    const int T = cfg.num_passes, extra_p = T - 1, core_len = cfg.core_len();
+    // T = 1 (the reference's control_t1) keeps one core copy, folded for pass slot (0, 0) and used on pass 0
+    const int T = cfg.num_passes, extra_p = T - 1, core_len = cfg.core_len(), core_copies = std::max(1, extra_p);
     const int max_slot = cfg.t_max >= 2 ? std::max(0, cfg.t_max - 2) : -1;
     const int64_t D = cfg.hc_dim;
 
@@ -824,14 +825,14 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     // 3. the core's per-pass LoRAs; 4. the coda's LoRAs
     const size_t n_tgt = (size_t) LoopTarget::kCount;
     int hooks = 0, max_in = (int) cfg.n_embd;
-    st.core_loras.assign((size_t) extra_p * (size_t) core_len * n_tgt, LoopLoraPair{});
-    for (int p = 1; p < T; ++p)
+    st.core_loras.assign((size_t) core_copies * (size_t) core_len * n_tgt, LoopLoraPair{});
+    for (int p = 1; p <= core_copies; ++p)
         for (int i = 0; i < core_len; ++i)
             for (int t = 0; t < (int) LoopTarget::kCount; ++t) {
                 // one folded copy per pass: B carries that pass's gate (the A side is the same for every pass)
                 LoopLoraPair& dst = st.core_loras[((size_t) (p - 1) * core_len + i) * n_tgt + t];
                 if (!upload_folded_lora(st, tensors, "core_steps." + std::to_string(i) + ".layer." + target_suffix((LoopTarget) t),
-                                        g, cfg.core_start + i, (LoopTarget) t, cfg.lora_alpha, p - 1, T - 1 - p,
+                                        g, cfg.core_start + i, (LoopTarget) t, cfg.lora_alpha, p - 1, std::max(0, T - 1 - p),
                                         cfg.per_pass_conditioning, max_slot, dst, seen, err))
                     return false;
                 if (dst.valid()) { ++hooks; max_in = std::max(max_in, dst.in_dim); }
@@ -899,7 +900,7 @@ bool read_sidecar(const std::string& st_path, LoopAdapter& cfg, float& ckpt_omeg
     };
     if (const JsonVal* v = root.get("version"); v && v->type == JsonVal::kNum) cfg.format_version = (int) v->num;
     if (const JsonVal* v = root.get("arch"); v && v->type == JsonVal::kStr && v->str != "qwen4_exp") {
-        err = "loop adapter: " + jpath + " is for arch '" + v->str + "', not qwen4_exp (Qwen3.8-Flash-Next)";
+        err = "loop adapter: " + jpath + " is for arch '" + v->str + "', not qwen4_exp";
         return false;
     }
     get_int("core_start", cfg.core_start);
@@ -944,8 +945,9 @@ const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target
     const int ti = (int) target;
     if (ti < 0 || ti >= (int) LoopTarget::kCount) return nullptr;
     const size_t n_tgt = (size_t) LoopTarget::kCount;
-    if (pass >= 1 && pass < num_passes && in_core(layer)) {
-        const size_t idx = ((size_t) (pass - 1) * (size_t) core_len() + (size_t) (layer - core_start)) * n_tgt + ti;
+    if (in_core(layer) && ((pass >= 1 && pass < num_passes) || (pass == 0 && num_passes == 1))) {
+        const size_t copy = pass >= 1 ? (size_t) (pass - 1) : 0;   // T = 1: pass 0 carries slot (0, 0)
+        const size_t idx = (copy * (size_t) core_len() + (size_t) (layer - core_start)) * n_tgt + ti;
         return idx < st.core_loras.size() && st.core_loras[idx].valid() ? &st.core_loras[idx] : nullptr;
     }
     if (pass == 0 && layer >= core_end && layer < core_end + coda_lora_layers) {
@@ -963,12 +965,12 @@ void loop_adapter_free() {
 bool loop_adapter_load(const std::string& path, int num_passes, float cd_omega, const core::ModelGeometry& g,
                        std::string& summary, std::string& err) {
     loop_adapter_free();
-    if (num_passes < 2 || num_passes > 8) {
-        err = "loop adapter: --loop-passes must be 2..8 (got " + std::to_string(num_passes) + ")";
+    if (num_passes < 1 || num_passes > 8) {
+        err = "loop adapter: --loop-passes must be 1..8 (got " + std::to_string(num_passes) + ")";
         return false;
     }
     if ((!g.arch.empty() && g.arch != "qwen4exp") || g.hc <= 0 || g.n_layers <= 0) {
-        err = "loop adapter: needs Qwen3.8-Flash-Next (qwen4exp, hyper-connections); this model is '" + g.arch + "'";
+        err = "loop adapter: needs a qwen4exp model (Qwen3.8-Flash-Next, Qwen4-35B-A3B); this model is '" + g.arch + "'";
         return false;
     }
     LoopAdapter cfg;
@@ -1021,9 +1023,10 @@ bool loop_adapter_load(const std::string& path, int num_passes, float cd_omega, 
     }
     char buf[768];
     std::snprintf(buf, sizeof buf,
-                  "T=%d (trained %d) core=[%d,%d) coda=%d hooks=%d t_max=%d v%d cd_omega=%.3f cd_ref=%s vheads=%s; "
+                  "T=%d%s (trained %d) core=[%d,%d) coda=%d hooks=%d t_max=%d v%d cd_omega=%.3f cd_ref=%s vheads=%s; "
                   "%.1f MiB on device; %zu tensors read, %d DFlash bridge tensors ignored, %d unread%s%s; %s",
-                  cfg.num_passes, trained, cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
+                  cfg.num_passes, cfg.num_passes == 1 ? " (control: one pass, core slot-0 + coda LoRAs)" : "", trained,
+                  cfg.core_start, cfg.core_end, cfg.coda_lora_layers, cfg.total_lora_hooks,
                   cfg.t_max, cfg.format_version, cfg.cd_omega, cfg.cd_ref_first ? "first" : "prev",
                   vhead_tile_on() ? "tiled" : "asis",
                   (double) cfg.device_bytes / 1048576.0, seen.size(), ignored_bridges, unread,
@@ -1063,7 +1066,7 @@ std::vector<LoopStep> build_loop_schedule(const core::ModelGeometry& g, int64_t 
     };
     std::vector<LoopStep> out;
     const LoopAdapter& la = g_pub;
-    if (!la.loaded()) {
+    if (!la.looped()) {   // unloaded, or T = 1: the stock order (T = 1's LoRAs hang off pass 0)
         out.reserve((size_t) (layer_hi - layer_lo));
         for (int64_t l = layer_lo; l < layer_hi; ++l) {
             LoopStep s = base_step(l);
