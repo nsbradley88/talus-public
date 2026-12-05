@@ -8741,6 +8741,8 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                              {"loop_passes", la.num_passes}, {"loop_core_start", la.core_start},
                              {"loop_core_end", la.core_end}, {"loop_cd_omega_bits", (int64_t) omega},
                              {"loop_cd_ref_first", la.cd_ref_first}, {"loop_cd_rms_match", la.cd_rms_match},
+                             {"loop_cd_rms_per_stream", la.cd_rms_per_stream}, {"loop_s_hat_rms", la.s_hat_rms_match},
+                             {"loop_delta_rms", la.delta_rms_match}, {"loop_mixer_mask", (int64_t) la.mixer_mask},
                              {"loop_vhead_tiled", la.vhead_tiled}})
                         c.switches.emplace_back(sw.first, sw.second);
                 }

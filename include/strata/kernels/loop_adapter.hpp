@@ -78,7 +78,12 @@ struct LoopAdapter {
     float lora_alpha = 32.0f;
     float cd_omega = 0.0f;         ///< LoopCD-Hidden weight (0 = off)
     bool cd_ref_first = false;     ///< LoopCD reference: false = the previous pass ("prev"), true = pass 0 ("first")
-    bool cd_rms_match = true;      ///< LoopCD keeps each token's RMS (over all hc streams)
+    bool cd_rms_match = true;      ///< LoopCD keeps each token's RMS
+    bool cd_rms_per_stream = false;///< LoopCD's RMS: per stream ("per_stream") or over all hc streams ("global", v3 default)
+    bool s_hat_rms_match = false;  ///< entry s_hat = rms_match(ns, anchor) ("rms_match") or ns * rms(anchor) ("mul_ref_rms", v3 default)
+    bool delta_rms_match = false;  ///< entry / mixer deltas RMS-matched per stream to their reference, gates through tanh
+    uint64_t mixer_mask = ~0ull;   ///< core steps that have a cross-pass mixer (bit i = core step i; v3 default: all)
+    int zero_loras = 0;            ///< LoRAs whose B is all zero, not uploaded (no compute)
     bool per_pass_conditioning = true;
     int64_t n_layers = 48;
     int64_t n_embd = 2560;
@@ -98,6 +103,7 @@ struct LoopAdapter {
     int core_len() const { return core_end - core_start; }
     int extra_passes() const { return loaded() ? (num_passes - 1) : 0; }
     bool in_core(int64_t layer) const { return layer >= core_start && layer < core_end; }
+    bool has_mixer(int core_step) const { return core_step >= 0 && core_step < 64 && ((mixer_mask >> core_step) & 1ull); }
 
     /// The pre-folded LoRA for `(pass, physical layer, target)`, or null.
     const LoopLoraPair* lora(int pass, int64_t layer, LoopTarget target) const;
