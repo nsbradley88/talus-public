@@ -2,11 +2,11 @@
 # Loop4-HC bridge parity (Talus): build tools/loop4hc/parity_test.cu with the engine's loop_adapter.cu twice - as is
 # (must pass) and with -DLOOP4HC_BREAK_FOR_TEST (a deliberately wrong depth attention; must FAIL) - and run both on
 # the cases make_parity_case.py wrote.
-#   run_parity.sh CASE_DIR        (ROCM_SDK: the ROCm SDK root, default ~/strata-looped/rocm/install; ARCH: gfx1151)
+#   run_parity.sh CASE_DIR        (ROCM_SDK: the ROCm SDK root, default ~/rocm/install as in build.sh; ARCH: gfx1151)
 set -euo pipefail
 CASES=$(cd "$1" && pwd)
 cd "$(dirname "$0")/../.."
-SDK=${ROCM_SDK:-$HOME/strata-looped/rocm/install}; ARCH=${ARCH:-gfx1151}
+SDK=${ROCM_SDK:-$HOME/rocm/install}; ARCH=${ARCH:-gfx1151}
 BC=$SDK/amdgcn/bitcode; [ -d "$BC" ] || BC=$SDK/lib/llvm/amdgcn/bitcode
 CXX=$SDK/lib/llvm/bin/clang++
 OUT=${OUT:-build-loop4hc-parity}; mkdir -p $OUT
