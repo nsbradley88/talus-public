@@ -704,6 +704,7 @@ struct Options {
     std::string loop_adapter;              ///< --loop-adapter FILE (.safetensors + its sibling .json)
     int loop_passes = 0;                   ///< --loop-passes N: core passes T (1..8; 0 = 2 with an adapter; -1 = off)
     float loop_cd_omega = -1.0f;           ///< --loop-cd-omega F: LoopCD-Hidden weight (< 0: the checkpoint's, else 0)
+    bool loop_prompt_split = false;        ///< --loop-prompt-split on|off: Loop4-HC Prompt-Split (prompt at T=1)
 };
 
 void usage() {
@@ -855,6 +856,8 @@ void usage() {
                  "  --loop-passes N|off  core passes T with --loop-adapter (2..8, default 2; 1: one pass with the core and coda\n"
                  "                       LoRAs, the reference's T=1 control); off: the adapter is not loaded\n"
                  "  --loop-cd-omega F    LoopCD-Hidden weight after the last pass (default: the checkpoint's, 0 = off)\n"
+                 "  --loop-prompt-split on|off  Loop4-HC v3.0 adapters: prompt tokens at stock depth, generated tokens\n"
+                 "                       at T (default off: Uniform, both at T)\n"
                  "  --no-token-graph     A/B: two graphs per layer (the host launches each) instead of one per token\n"
                  "  --no-fused-gr        A/B: the six-kernel hyper-connection read and a separate write (native)\n"
                  "  --prefill CHUNK      batched prompt processing in chunks of CHUNK tokens (needs --native); auto =\n"
@@ -2294,6 +2297,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 o.loop_passes = (int) n;
             }
         }
+        else if (a == "--loop-prompt-split") {
+            const std::string v = next("--loop-prompt-split");
+            if (v == "on" || v == "1" || v == "true") o.loop_prompt_split = true;
+            else if (v == "off" || v == "0" || v == "false") o.loop_prompt_split = false;
+            else {
+                std::fprintf(stderr, "--loop-prompt-split: on or off, got '%s'\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--loop-cd-omega") {
             const std::string v = next("--loop-cd-omega");
             char* end = nullptr;
@@ -3429,7 +3441,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         }
         std::string loop_sum, loop_err;
         if (!strata::kernels::loop_adapter_load(o.loop_adapter, o.loop_passes > 0 ? o.loop_passes : 2, o.loop_cd_omega,
-                                                g, loop_sum, loop_err)) {
+                                                g, loop_sum, loop_err, o.loop_prompt_split)) {
             std::fprintf(stderr, "talus generate: --loop-adapter: %s\n", loop_err.c_str());
             return 2;
         }
@@ -8745,6 +8757,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                              {"loop_delta_rms", la.delta_rms_match}, {"loop_mixer_mask", (int64_t) la.mixer_mask},
                              {"loop_vhead_tiled", la.vhead_tiled}})
                         c.switches.emplace_back(sw.first, sw.second);
+                    if (la.loop4hc) {   // Loop4-HC: its format and Prompt-Split (a prompt read in one mode is not the other's)
+                        c.switches.emplace_back("loop4hc", 1);
+                        c.switches.emplace_back("loop_prompt_split", la.prompt_split ? 1 : 0);
+                    }
                 }
                 config_fp = strata::core::session_config_fingerprint(c);
             }
@@ -11089,6 +11105,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return true;
             };
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
+                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
+                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
+                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
+                } loop_prompt_phase;
                 strata::core::progress_at("reading the prompt (verify windows), from token", a);
                 struct NoHeadSampling {
                     strata::core::Verifier& v;
@@ -13513,6 +13533,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // parity's verifier keeps its own window), and stage 1 runs window K once stage 0 is done with it.  Every
             // stage runs the same windows in the same order as read_windows below, so the session ends the same.
             auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
+                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
+                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
+                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
+                } loop_prompt_phase;
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
@@ -13599,6 +13623,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             };
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
+                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
+                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
+                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
+                } loop_prompt_phase;
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);

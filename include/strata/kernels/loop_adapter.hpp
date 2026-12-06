@@ -15,6 +15,15 @@
 // mixer, the core layers carry the pass-slot-0 LoRAs (pass_delta[0] + rem_delta[0]) and the coda its LoRAs.
 // Each extra pass has its own GDN recurrent state and QSA K/V state (extra session slots); the base weights, the
 // expert cache and the RAM experts are shared by every pass.
+//
+// A second format, Loop4-HC v3.0 (0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B, Apache-2.0; sidecar "version":
+// "loop4-hc-v3.0-zero-lora"), runs on the same schedule and state slots with other bridges: the workspace entry and the
+// cross-pass mixers are softmax depth attention over the pass HISTORY (entry: the anchor and every earlier pass's core
+// exit; mixer: the layer's own output and its output on every earlier pass), the mixers run AFTER their layers (15, 19,
+// 23, 27), and nothing else changes (no LoRAs).  Its kernels live in loop4hc_bridge.cuh, shared with our Strata fork.
+// Prompt-Split (--loop-prompt-split, Loop4-HC only): prompt rows run every pass with the bridges off (an extra pass
+// starts from the anchor, no mixers) and leave the core with pass 0's output, as vllm_loop4hc does; generated rows
+// run the loop.  docs/LOOPED.md#loop4-hc-v30.
 #pragma once
 
 #include <cstdint>
@@ -65,6 +74,8 @@ struct LoopStep {
     bool run_cross_pass_mixer = false; ///< before every core_step on pass >= 1
     bool materialize_after = false;    ///< the step's FFN write is applied to R at its end (not folded forward)
     bool pending_before = false;       ///< the previous step left its FFN write for this step's first read
+    int tap = -1;                      ///< Loop4-HC: the step's output is kept for the later passes (a mixer layer or the
+                                       ///< core exit, every pass); its index among those core steps (-1: not kept)
 };
 
 struct LoopAdapter {
@@ -97,6 +108,13 @@ struct LoopAdapter {
     std::string ckpt_path;
     std::string sidecar_path;      ///< the sidecar `<stem>.json` read at load ("" when there was none)
     bool vhead_tiled = true;       ///< the GDN LoRAs' value heads reordered to the GGUF's tiled order (TALUS_LOOP_VHEAD_ORDER)
+    bool loop4hc = false;          ///< the Loop4-HC v3.0 format (depth-attention bridges; see the top of this file)
+    bool prompt_split = false;     ///< Loop4-HC Prompt-Split: prompt rows at stock depth (T_prompt = 1), generated rows at T
+    int query_dim = 0;             ///< Loop4-HC: the bridges' query width (64)
+    int max_extra_slots = 0;       ///< Loop4-HC: the trained per-pass slots (q_pass_emb rows: max_trained_passes - 1)
+    uint64_t tap_mask = 0;         ///< Loop4-HC: core steps whose output is kept (the mixer steps and the last core step)
+    int n_taps = 0;                ///< Loop4-HC: popcount(tap_mask)
+    std::string format = "v3";     ///< "v3" (alesha / Titus) or "loop4hc-v3.0"
 
     bool loaded() const { return is_loaded && num_passes >= 1; }
     bool looped() const { return loaded() && num_passes >= 2; }   ///< extra core passes run (T >= 2)
@@ -129,8 +147,10 @@ const LoopAdapter& loop_adapter();
 /// Load a checkpoint (`.safetensors` + its sibling `.json`), check it against the model's geometry, pre-fold every
 /// pass gate for `num_passes`, and upload the FP32 weights and fixed scratch to the current device.
 /// `cd_omega` < 0 takes the checkpoint's `loop_cd_omega` (0 when it has none).  False with `err` on any mismatch.
+/// `prompt_split` (Loop4-HC only): prompt rows at stock depth.  A Loop4-HC adapter at `num_passes` 1 is checked and
+/// then left unloaded: T = 1 is the stock model exactly (the reference's identity), so the stock path runs.
 bool loop_adapter_load(const std::string& safetensors_path, int num_passes, float cd_omega,
-                       const core::ModelGeometry& g, std::string& summary, std::string& err);
+                       const core::ModelGeometry& g, std::string& summary, std::string& err, bool prompt_split = false);
 
 /// Free the device memory the adapter holds (safe to call when unloaded).
 void loop_adapter_free();
@@ -181,6 +201,32 @@ void loop_gdn_ab_epilogue(const float* alpha, const float* beta, const float* dt
 /// LoopCD-Hidden on [n_tok, hc_dim]: R_out = m_cur + omega * (m_cur - m_ref), RMS-matched per token over all hc
 /// streams when `cd_rms_match` (no-op when omega == 0).  `R_out` may alias `m_cur`.
 void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float omega, int n_tok, void* stream);
+
+/// FP32 checkpoint rows the loop keeps per window row, each [hc_dim] (0 when not looped): v3 3 (anchor, m_prev,
+/// pass 0's output), Loop4-HC 1 + taps x (T - 1) (the anchor, then every kept step's output on passes 0 .. T-2).
+int loop_ckpt_slots();
+
+/// The loop's work at a step's start / end, R materialized ([n_tok, hc_dim] FP32).  `ck` points at the window's first
+/// row in checkpoint slot 0; slot k is `ck + k * ck_stride` (floats).  Prompt-Split: `prompt_dev` is a device int
+/// read when the kernels run (verify windows: a captured graph serves both phases), `prompt_host` true when every row
+/// is a prompt row and the host knows it (the prompt path); with both off the loop runs as without Prompt-Split.
+void loop_step_before(const LoopStep& s, float* R, float* ck, size_t ck_stride, int n_tok, const int* prompt_dev,
+                      bool prompt_host, void* stream);
+void loop_step_after(const LoopStep& s, float* R, float* ck, size_t ck_stride, int n_tok, const int* prompt_dev,
+                     bool prompt_host, void* stream);
+
+/// Prompt-Split: true while the engine reads prompt tokens through verify windows (read_windows); the windows'
+/// staging copies it to the device flag.  Host-global, default false (generation).
+void loop_set_prompt_phase(bool on);
+bool loop_prompt_phase();
+
+/// Loop4-HC: one bridge on explicit inputs.  kind 0: the workspace entry of extra pass `pass` (base = the anchor,
+/// prev[0 .. pass-1] = the core exits of passes 0 .. pass-1); kind 1: the mixer after core step `core_step` on pass
+/// `pass` (base = the step's output, prev = its outputs on passes 0 .. pass-1).  Every pointer [n_tok, hc_dim] FP32;
+/// `out` may alias `base`.  `prompt` (device int, may be null) != 0: out = base.  The step hooks call it, and so does
+/// tools/loop4hc/parity_test.cu.
+void loop4hc_bridge(int kind, int pass, int core_step, const float* base, const float* const* prev, float* out,
+                    int n_tok, const int* prompt, void* stream);
 
 /// Row count from which the prompt path's LoRA / mixer / entry products go through BLAS (fewer rows: the fixed
 /// kernels).  Above every verify window size, so no BLAS call is ever captured into a decode graph.

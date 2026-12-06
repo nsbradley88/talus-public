@@ -788,7 +788,8 @@ impl ServerConfig {
                 // Looped Qwen3.8-Flash-Next (docs/LOOPED.md; the engine checks the values)
                 | "--loop-adapter"
                 | "--loop-passes"
-                | "--loop-cd-omega") => {
+                | "--loop-cd-omega"
+                | "--loop-prompt-split") => {
                     i += 1;
                     let val = argv
                         .get(i)

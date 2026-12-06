@@ -539,7 +539,7 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, h_lmode_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -669,7 +669,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
-              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
+              mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
+              (!strata::kernels::loop_adapter().prompt_split || mapped(64, (void**) &h_lmode_, (void**) &m_lmode_));
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
@@ -700,9 +701,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T);
         ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
         if (strata::kernels::loop_adapter().loaded()) {   // the loop's checkpoints and a/b scratch (unloaded: not carved)
-            R_anchor_ = b.take<float>(T * HC * N);
-            R_mprev_ = b.take<float>(T * HC * N);
-            R_m0_ = b.take<float>(T * HC * N);
+            ck_stride_ = (size_t) (T * HC * N);
+            R_ck_ = b.take<float>((uint64_t) strata::kernels::loop_ckpt_slots() * T * HC * N);
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
         }
@@ -1007,6 +1007,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const LoopAdapter& la = loop_adapter();
     const bool loop_on = la.loaded();
     auto Rck = [&](float* base, int tb) { return base + (size_t) tb * HC * N; };   // a loop checkpoint's group rows
+    const int* loop_prompt = la.prompt_split ? (const int*) m_lmode_ : nullptr;   // Prompt-Split: the window's phase
 
     // ---------------------------------------------------------------- pre(step, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -1015,13 +1016,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
-        if (loop_on) {   // the loop's entry into a core pass (the previous step's FFN write is materialized in R)
-            if (stp.save_anchor_before)
-                cudaMemcpyAsync(Rck(R_anchor_, tb), Rt(tb), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            if (stp.run_workspace_entry) loop_workspace_entry(Rck(R_anchor_, tb), Rck(R_mprev_, tb), Rt(tb), pass - 1, n, cs);
-            if (stp.run_cross_pass_mixer)
-                loop_cross_pass_mixer(Rt(tb), Rck(R_mprev_, tb), Rt(tb), pass - 1, stp.core_step, n, cs);
-        }
+        if (loop_on)   // the loop's entry into a core pass (the previous step's FFN write is materialized in R)
+            loop_step_before(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt, false, cs);
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
         const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -1816,19 +1812,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 24, grp);
         // the loop's checkpoints after a materialized step: the anchor (before the core), pass 0's core output (the
         // LoopCD reference "first"), LoopCD on the last pass, and m_prev (the next pass's entry / mixer input)
-        auto loop_after = [&] {
-            if (stp.save_anchor_after)
-                cudaMemcpyAsync(Rck(R_anchor_, tb), Rt(tb), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            if (stp.save_mprev_after) {
-                const bool cd = la.cd_omega != 0.0f;
-                if (cd && pass == 0 && la.cd_ref_first)
-                    cudaMemcpyAsync(Rck(R_m0_, tb), Rt(tb), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-                if (cd && pass == la.num_passes - 1)   // ref: pass 0's output ("first") or the previous pass's ("prev")
-                    loop_cd_hidden(Rt(tb), la.cd_ref_first ? Rck(R_m0_, tb) : Rck(R_mprev_, tb), Rt(tb), la.cd_omega, n, cs);
-                if (pass < la.num_passes - 1)   // the last pass's output is never read as m_prev
-                    cudaMemcpyAsync(Rck(R_mprev_, tb), Rt(tb), (size_t) n * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-            }
-        };
+        // (Loop4-HC: the mixer after the layer, the kept outputs, LoopCD, Prompt-Split's exit; loop_adapter.cu)
+        auto loop_after = [&] { loop_step_after(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt, false, cs); };
         if (sidx + 1 == loop_plan.size() && l == g.n_layers - 1) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -2306,6 +2291,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
+    if (h_lmode_ != nullptr) *(volatile int32_t*) h_lmode_ = strata::kernels::loop_prompt_phase() ? 1 : 0;   // Prompt-Split
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;

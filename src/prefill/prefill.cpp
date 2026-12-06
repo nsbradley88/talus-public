@@ -904,7 +904,8 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
-    float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // the loop adapter's residual checkpoints
+    float* R_ck = nullptr;    // the loop adapter's residual checkpoints: loop_ckpt_slots() slots of [T, D]
+    size_t ck_stride = 0;     // floats between two checkpoint slots
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -1418,10 +1419,12 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
-    if (strata::kernels::loop_adapter().loaded()) {   // the loop's checkpoints (bytes_needed_impl counts them here too)
-        m.R_anchor = o.take<float>(T * D, ok); m.R_mprev = o.take<float>(T * D, ok); m.R_m0 = o.take<float>(T * D, ok);
+    if (const int slots = strata::kernels::loop_ckpt_slots(); slots > 0) {   // the loop's checkpoints (bytes_needed_impl counts them too)
+        m.R_ck = o.take<float>((size_t) slots * T * D, ok);
+        m.ck_stride = T * D;
     } else {
-        m.R_anchor = m.R_mprev = m.R_m0 = nullptr;
+        m.R_ck = nullptr;
+        m.ck_stride = 0;
     }
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     if (!gr_unfused() && fn_hc16()) m.xn = reinterpret_cast<float*>(o.take<uint16_t>(T * D, ok));   // 16-bit R
@@ -2101,16 +2104,16 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     // `grs`.  Net over-count T*(D-HC)*4 bytes: 42 MB at a 1024-token chunk, 252 MB (48 Q8_0 slots) at 6144 - the
     // prompt path was told it had less room than it did.  Safe - the direction is over-estimating, and `take`
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
-    const bool loop_bufs = strata::kernels::loop_adapter().loaded();   // carve's R_anchor, R_mprev, R_m0 after R
+    const size_t loop_slots = (size_t) strata::kernels::loop_ckpt_slots();   // carve's loop checkpoints after R
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
-        if (loop_bufs) { f(T * D); f(T * D); f(T * D); }
+        if (loop_slots > 0) f(loop_slots * T * D);
         if (gr_unfused()) f(T * D);
         else if (fn_hc16()) o.take<uint16_t>(T * D, ok);   // 16-bit R in the xn slot
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
         f(T * N); f(T * D); f(T * D);
-        if (loop_bufs) { f(T * D); f(T * D); f(T * D); }
+        if (loop_slots > 0) f(loop_slots * T * D);
     }
     o.take<uint16_t>(T * (D + (hc_pad_alloc() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
     f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
@@ -2858,16 +2861,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 stats_.ms_ple += ms_since(tp);
             }
             if (loop_on) {   // a core pass's entry: R was materialized by the previous step (no fused norm carried over)
-                if (stp.save_anchor_before)
-                    cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
-                if (stp.run_workspace_entry) {
-                    strata::kernels::loop_workspace_entry(m.R_anchor, m.R_mprev, m.R, pass - 1, (int) T, m.cs);
-                    normed = false;
-                }
-                if (stp.run_cross_pass_mixer) {
-                    strata::kernels::loop_cross_pass_mixer(m.R, m.R_mprev, m.R, pass - 1, stp.core_step, (int) T, m.cs);
-                    normed = false;
-                }
+                // (Prompt-Split: every row here is a prompt row)
+                strata::kernels::loop_step_before(stp, m.R, m.R_ck, m.ck_stride, (int) T, nullptr, la.prompt_split, m.cs);
+                if (stp.run_workspace_entry || stp.run_cross_pass_mixer) normed = false;
             }
             for (int half = 0; half < 2; ++half) {
                 // ---- the hyper-connection read of this half
@@ -4458,20 +4454,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-                if (loop_mat) {   // the loop's checkpoints: the anchor, pass 0's core output, LoopCD, m_prev
-                    if (stp.save_anchor_after)
-                        cudaMemcpyAsync(m.R_anchor, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
-                    if (stp.save_mprev_after) {
-                        const bool cd = la.cd_omega != 0.0f;
-                        if (cd && pass == 0 && la.cd_ref_first)
-                            cudaMemcpyAsync(m.R_m0, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
-                        if (cd && pass == la.num_passes - 1)   // ref: pass 0's output ("first") or the previous pass's ("prev")
-                            strata::kernels::loop_cd_hidden(m.R, la.cd_ref_first ? m.R_m0 : m.R_mprev, m.R, la.cd_omega,
-                                                            (int) T, m.cs);
-                        if (pass < la.num_passes - 1)
-                            cudaMemcpyAsync(m.R_mprev, m.R, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToDevice, m.cs);
-                    }
-                }
+                if (loop_mat)   // the loop's checkpoints: the anchor, pass 0's core output, LoopCD, m_prev (v3); the
+                                // mixer after the layer and the kept outputs (Loop4-HC); Prompt-Split: prompt rows
+                    strata::kernels::loop_step_after(stp, m.R, m.R_ck, m.ck_stride, (int) T, nullptr, la.prompt_split, m.cs);
                 if (fn_dump_dir != nullptr && fn_dump_dir[0] != '\0') {
                     char tag[96];
                     std::snprintf(tag, sizeof(tag),

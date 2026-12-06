@@ -763,7 +763,8 @@ pub fn exec_args(orig: &[String], config: &Path) -> Vec<String> {
             | "--resident-budget-gib"
             | "--loop-adapter"
             | "--loop-passes"
-            | "--loop-cd-omega" => {
+            | "--loop-cd-omega"
+            | "--loop-prompt-split" => {
                 i += 2;
                 continue;
             }
