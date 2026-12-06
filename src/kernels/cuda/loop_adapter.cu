@@ -1166,7 +1166,8 @@ bool upload_l4(LoopAdapterStore& st, int dev, const std::map<std::string, HostTe
         if (n_bad) err += " " + std::to_string(n_bad) + " wrong shape (" + bad + (n_bad > 4 ? ", ..." : "") + ");";
         return false;
     }
-    auto T_ = [&](const std::string& n) -> const std::vector<float>& { seen.insert(n); return tensors.at(n).data; };
+    for (const auto& kv : want) seen.insert(kv.first);   // every tensor checked by name and shape (T = 1 folds none of them)
+    auto T_ = [&](const std::string& n) -> const std::vector<float>& { return tensors.at(n).data; };
     const int T = cfg.num_passes;
     auto slot = [&](int i) { return std::max(0, std::min(i, (int) E - 1)); };   // vllm_loop4hc's _clamp_slot
     auto load_bridge = [&](const std::string& p, bool entry, L4BridgeDev& b) -> bool {
@@ -1334,7 +1335,7 @@ bool loop_adapter_load(const std::string& path, int num_passes, float cd_omega, 
         char buf[768];
         std::snprintf(buf, sizeof buf,
                       "Loop4-HC v3.0 T=%d%s (trained %d) core=[%d,%d) entry rank %d, mixers after %s (rank %d), query %d, "
-                      "%s, cd_omega=%.3f; %.1f MiB on device; %zu tensors read, 0 unread; sidecar %s",
+                      "%s, cd_omega=%.3f; %.1f MiB on device; %zu tensors checked and read, 0 unread; sidecar %s",
                       cfg.num_passes, cfg.num_passes == 1 ? " (= the stock model: checked, not run)" : "", trained,
                       cfg.core_start, cfg.core_end, cfg.entry_rank, ml.c_str(), cfg.mixer_rank, cfg.query_dim,
                       cfg.prompt_split ? "Prompt-Split (prompt T=1, generation T)" : "Uniform (prompt and generation T)",
@@ -1698,11 +1699,11 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 // ================================ step hooks (v3 and Loop4-HC) ================================
 
 namespace {
-bool g_prompt_phase = false;
+int64_t g_prompt_end = -1;
 }  // namespace
 
-void loop_set_prompt_phase(bool on) { g_prompt_phase = on; }
-bool loop_prompt_phase() { return g_prompt_phase; }
+void loop_set_prompt_end(int64_t pos) { g_prompt_end = pos; }
+int64_t loop_prompt_end() { return g_prompt_end; }
 
 int loop_ckpt_slots() {
     const LoopAdapter& la = g_pub;
@@ -1770,8 +1771,8 @@ void loop4hc_bridge(int kind, int pass, int core_step, const float* base, const 
             p.y = st.d_ws_na; p.y_ld = D;
             proj_b_kernel<0><<<dim3(tiles(D, kThreads), tiles(nt, kTokTile)), kThreads, 0, cs>>>(p);
         }
-        loop4hc::launch_combine(b_ptr, st.d_ws_st, st.d_ws_na, b.g1[(size_t) pi], b.g2[(size_t) pi], o_ptr, prompt, nt,
-                                N, HC, kRmsEps, cs);
+        loop4hc::launch_combine(b_ptr, st.d_ws_st, st.d_ws_na, b.g1[(size_t) pi], b.g2[(size_t) pi], o_ptr,
+                                prompt != nullptr ? prompt + t0 : nullptr, nt, N, HC, kRmsEps, cs);
     }
 }
 
@@ -1837,7 +1838,7 @@ void loop_step_after(const LoopStep& s, float* R, float* ck, size_t ck_stride, i
             return;
         }
         if (la.cd_omega != 0.0f) loop_cd_hidden(R, m0, R, la.cd_omega, n_tok, stream);
-        if (prompt_dev != nullptr) loop4hc::launch_prompt_exit(R, m0, prompt_dev, (size_t) n_tok * la.hc_dim, cs);
+        if (prompt_dev != nullptr) loop4hc::launch_prompt_exit(R, m0, prompt_dev, (size_t) n_tok, (size_t) la.hc_dim, cs);
     }
 }
 

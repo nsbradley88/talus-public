@@ -207,23 +207,24 @@ void loop_cd_hidden(const float* m_cur, const float* m_ref, float* R_out, float 
 int loop_ckpt_slots();
 
 /// The loop's work at a step's start / end, R materialized ([n_tok, hc_dim] FP32).  `ck` points at the window's first
-/// row in checkpoint slot 0; slot k is `ck + k * ck_stride` (floats).  Prompt-Split: `prompt_dev` is a device int
-/// read when the kernels run (verify windows: a captured graph serves both phases), `prompt_host` true when every row
-/// is a prompt row and the host knows it (the prompt path); with both off the loop runs as without Prompt-Split.
+/// row in checkpoint slot 0; slot k is `ck + k * ck_stride` (floats).  Prompt-Split: `prompt_dev` is one device int per
+/// row (1: a prompt row), read when the kernels run (verify windows: a captured graph serves both kinds of rows, and a
+/// window can hold both: the first decode window's row 0 is the prompt's last token); `prompt_host` true when every
+/// row is a prompt row and the host knows it (the prompt path); with both off the loop runs as without Prompt-Split.
 void loop_step_before(const LoopStep& s, float* R, float* ck, size_t ck_stride, int n_tok, const int* prompt_dev,
                       bool prompt_host, void* stream);
 void loop_step_after(const LoopStep& s, float* R, float* ck, size_t ck_stride, int n_tok, const int* prompt_dev,
                      bool prompt_host, void* stream);
 
-/// Prompt-Split: true while the engine reads prompt tokens through verify windows (read_windows); the windows'
-/// staging copies it to the device flag.  Host-global, default false (generation).
-void loop_set_prompt_phase(bool on);
-bool loop_prompt_phase();
+/// Prompt-Split: the current request's prompt length.  A verify window row at a position below it is a prompt row
+/// (its staging writes the per-row flags); -1 (the default): none.  Host-global, set per request before its prompt.
+void loop_set_prompt_end(int64_t pos);
+int64_t loop_prompt_end();
 
 /// Loop4-HC: one bridge on explicit inputs.  kind 0: the workspace entry of extra pass `pass` (base = the anchor,
 /// prev[0 .. pass-1] = the core exits of passes 0 .. pass-1); kind 1: the mixer after core step `core_step` on pass
 /// `pass` (base = the step's output, prev = its outputs on passes 0 .. pass-1).  Every pointer [n_tok, hc_dim] FP32;
-/// `out` may alias `base`.  `prompt` (device int, may be null) != 0: out = base.  The step hooks call it, and so does
+/// `out` may alias `base`.  `prompt` (one device int per row, may be null): rows with != 0 get out = base.  The step hooks call it, and so does
 /// tools/loop4hc/parity_test.cu.
 void loop4hc_bridge(int kind, int pass, int core_step, const float* base, const float* const* prev, float* out,
                     int n_tok, const int* prompt, void* stream);

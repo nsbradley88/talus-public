@@ -57,9 +57,22 @@ int main(int argc, char** argv) {
     std::map<int, std::vector<std::string>> by_T;
     while (std::getline(cf, line)) if (!line.empty()) by_T[std::atoi(line.c_str())].push_back(line);
     if (by_T.empty()) { std::fprintf(stderr, "parity: no cases in %s/cases.txt\n", dir.c_str()); return 2; }
-    int* d_flag = nullptr;
-    cudaMalloc(&d_flag, sizeof(int));
+    int* d_flag = nullptr;   // Prompt-Split's per-row flags
+    cudaMalloc(&d_flag, 1024 * sizeof(int));
     int fails = 0, n_cases = 0;
+    {   // the loader refuses a missing, an unexpected and a wrong-shaped tensor, naming it
+        std::ifstream lf(dir + "/loader_cases.txt");
+        std::string file, name;
+        while (lf >> file >> name) {
+            std::string sum, err;
+            const bool loaded = strata::kernels::loop_adapter_load(dir + "/" + file, 3, -1.0f, g, sum, err);
+            const bool ok = !loaded && err.find(name) != std::string::npos;
+            std::printf("  loader %-32s: %s  %s\n", file.c_str(), loaded ? "LOADED" : err.c_str(), ok ? "ok" : "FAIL");
+            strata::kernels::loop_adapter_free();
+            fails += ok ? 0 : 1;
+            ++n_cases;
+        }
+    }
     double worst = 0.0;
     for (const auto& [T, lines] : by_T) {
         std::string sum, err;
@@ -83,8 +96,8 @@ int main(int argc, char** argv) {
             cudaMalloc(&d_out, cnt * 4);
             const int core_step = kind == "entry" ? -1 : layer - 12;
             const int k = kind == "entry" ? 0 : 1;
-            int zero = 0, one = 1;
-            cudaMemcpy(d_flag, &zero, sizeof(int), cudaMemcpyHostToDevice);
+            std::vector<int> flags((size_t) n, 0);
+            cudaMemcpy(d_flag, flags.data(), (size_t) n * sizeof(int), cudaMemcpyHostToDevice);
             strata::kernels::loop4hc_bridge(k, pass, core_step, d_base, prev.data(), d_out, n, d_flag, nullptr);
             cudaDeviceSynchronize();
             const cudaError_t e1 = cudaGetLastError();
@@ -100,19 +113,22 @@ int main(int argc, char** argv) {
                 rmax = std::fmax(rmax, std::fabs((double) ref[i]));
             }
             const double rel = eff > 0 ? emax / eff : emax;
-            // Prompt-Split: the flag set -> out == base exactly
-            cudaMemcpy(d_flag, &one, sizeof(int), cudaMemcpyHostToDevice);
+            // Prompt-Split: rows flagged as prompt rows (every other row here) give back base exactly, the others the
+            // same bits as above
+            for (int r = 0; r < n; ++r) flags[(size_t) r] = r % 2;
+            cudaMemcpy(d_flag, flags.data(), (size_t) n * sizeof(int), cudaMemcpyHostToDevice);
+            std::vector<float> out2(cnt);
             strata::kernels::loop4hc_bridge(k, pass, core_step, d_base, prev.data(), d_out, n, d_flag, nullptr);
-            cudaMemcpy(out.data(), d_out, cnt * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(out2.data(), d_out, cnt * 4, cudaMemcpyDeviceToHost);
             bool ps_ok = true;
-            for (size_t i = 0; i < cnt; ++i) ps_ok = ps_ok && out[i] == base[i];
+            for (size_t i = 0; i < cnt; ++i) ps_ok = ps_ok && out2[i] == ((i / HD) % 2 ? base[i] : out[i]);
             cudaDeviceSynchronize();
             const cudaError_t e2 = cudaGetLastError();
             if (e2 != cudaSuccess) std::printf("  (prompt-flag run: %s)\n", cudaGetErrorString(e2));
             const bool ok = finite && rel <= tol && ps_ok && e1 == cudaSuccess && e2 == cudaSuccess;
             std::printf("  %-5s T=%d pass=%d layer=%3d n=%3d: max|out-ref| %.3e, effect %.3e (|ref| %.2f) -> rel %.3e, "
-                        "prompt flag %s  %s\n", kind.c_str(), T, pass, layer, n, emax, eff, rmax, rel,
-                        ps_ok ? "= base" : "DIFFERS", ok ? "ok" : "FAIL");
+                        "prompt rows %s  %s\n", kind.c_str(), T, pass, layer, n, emax, eff, rmax, rel,
+                        ps_ok ? "= base, others unchanged" : "DIFFER", ok ? "ok" : "FAIL");
             worst = std::fmax(worst, rel);
             fails += ok ? 0 : 1;
             ++n_cases;

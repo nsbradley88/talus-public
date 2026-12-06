@@ -670,7 +670,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
-              (!strata::kernels::loop_adapter().prompt_split || mapped(64, (void**) &h_lmode_, (void**) &m_lmode_));
+              (!strata::kernels::loop_adapter().prompt_split || mapped(T * 4 + 64, (void**) &h_lmode_, (void**) &m_lmode_));
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
@@ -1007,7 +1007,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const LoopAdapter& la = loop_adapter();
     const bool loop_on = la.loaded();
     auto Rck = [&](float* base, int tb) { return base + (size_t) tb * HC * N; };   // a loop checkpoint's group rows
-    const int* loop_prompt = la.prompt_split ? (const int*) m_lmode_ : nullptr;   // Prompt-Split: the window's phase
+    auto loop_prompt = [&](int tb) -> const int* {   // Prompt-Split: the group's per-row prompt flags
+        return la.prompt_split ? (const int*) m_lmode_ + tb : nullptr;
+    };
 
     // ---------------------------------------------------------------- pre(step, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -1017,7 +1019,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         stamp(l, 0, grp);
         if (loop_on)   // the loop's entry into a core pass (the previous step's FFN write is materialized in R)
-            loop_step_before(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt, false, cs);
+            loop_step_before(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt(tb), false, cs);
         const LayerView v(wt, l);
         const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
         const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -1693,7 +1695,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto post = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
         const int64_t l = stp.layer;
-        const int pass = stp.pass;
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
         const uint32_t ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
@@ -1813,7 +1814,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // the loop's checkpoints after a materialized step: the anchor (before the core), pass 0's core output (the
         // LoopCD reference "first"), LoopCD on the last pass, and m_prev (the next pass's entry / mixer input)
         // (Loop4-HC: the mixer after the layer, the kept outputs, LoopCD, Prompt-Split's exit; loop_adapter.cu)
-        auto loop_after = [&] { loop_step_after(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt, false, cs); };
+        auto loop_after = [&] { loop_step_after(stp, Rt(tb), Rck(R_ck_, tb), ck_stride_, n, loop_prompt(tb), false, cs); };
         if (sidx + 1 == loop_plan.size() && l == g.n_layers - 1) {
             if (!fuse_head_gr) {
                 if (dec_batch && !g_no_multi_gr) gr_write_multi(Rt(tb), bo_ + tb * N, inj2_ + tb * HC, gs, Rt(tb), n, cs);
@@ -2291,7 +2292,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = pos_t;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = pos_t;
     }
-    if (h_lmode_ != nullptr) *(volatile int32_t*) h_lmode_ = strata::kernels::loop_prompt_phase() ? 1 : 0;   // Prompt-Split
+    if (h_lmode_ != nullptr) {   // Prompt-Split: a row below the request's prompt end is a prompt row
+        const int64_t pe = strata::kernels::loop_prompt_end();
+        for (int t = 0; t < T; ++t) ((volatile int32_t*) h_lmode_)[t] = pos0 + t < pe ? 1 : 0;
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) h_flagA_ = 0;

@@ -10,6 +10,8 @@ adapter's own reference math (loop4hc/modules.py: DepthAttnResWorkspaceEntry, De
   *.bin                                    FP32 row-major inputs and reference outputs, [n, 4 * 2048]
   cases.txt                                one line per case:  T kind pass layer n base.bin ref.bin prev0.bin ...
                                            (kind: entry | mixer; prev: the K - 1 = pass earlier states)
+  l4_bad_{missing,extra,shape}.safetensors the same sidecar with one tensor missing / unexpected / of the wrong shape;
+  loader_cases.txt                         one line each: file  the tensor the loader must name when it refuses it
 Every parameter is random (gates, embeddings and slot biases too, which the real init zeroes), so every term of
 both bridges shows in the output.  The engine's test (parity_test.cu in each fork) loads the sidecar, runs each
 case through the engine's bridge code and compares.  Needs torch + safetensors (CPU).  This file is shared by the
@@ -92,6 +94,21 @@ def main():
             "per_pass_conditioning": True, "rms_eps": 1e-06}
     with open(os.path.join(a.out, "l4_random.json"), "w") as f:
         json.dump(side, f, indent=2)
+    # the loader's refusals: one tensor missing, one unexpected, one of the wrong shape (each must be refused BY NAME)
+    bad = {"missing": ("workspace_entry.q_rem_emb", None),
+           "extra": ("cross_pass_mixers.19.unexpected_bias", torch.zeros(4)),
+           "shape": ("cross_pass_mixers.23.k_proj", torch.zeros(4, 2048, 32))}
+    with open(os.path.join(a.out, "loader_cases.txt"), "w") as f:
+        for kind, (name, t) in bad.items():
+            tt = dict(tensors)
+            if t is None:
+                tt.pop(name)
+            else:
+                tt[name] = t
+            save_file(tt, os.path.join(a.out, f"l4_bad_{kind}.safetensors"))
+            with open(os.path.join(a.out, f"l4_bad_{kind}.json"), "w") as jf:
+                json.dump(side, jf, indent=2)
+            f.write(f"l4_bad_{kind}.safetensors {name}\n")
 
     def put(name, t):
         t.detach().float().contiguous().numpy().tofile(os.path.join(a.out, name))

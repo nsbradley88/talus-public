@@ -11105,10 +11105,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return true;
             };
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
-                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
-                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
-                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
-                } loop_prompt_phase;
                 strata::core::progress_at("reading the prompt (verify windows), from token", a);
                 struct NoHeadSampling {
                     strata::core::Verifier& v;
@@ -11482,6 +11478,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                           int* out_resumed_from0, int64_t* out_reread_to, int64_t* out_pin_at,
                                           int64_t* out_resumed_checkpoint) -> int {
                 cur.assign(ids, ids + n_ids);
+                strata::kernels::loop_set_prompt_end((int64_t) n_ids);   // Prompt-Split (Loop4-HC): rows below are prompt rows
                 const int64_t n = (int64_t) cur.size();
                 const bool keep_imgs = rust_images_set;   // w3 rust-port S12-v: set_images ran for this request
                 rust_images_set = false;
@@ -13533,10 +13530,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             // parity's verifier keeps its own window), and stage 1 runs window K once stage 0 is done with it.  Every
             // stage runs the same windows in the same order as read_windows below, so the session ends the same.
             auto read_windows_pl = [&](int64_t a, int64_t b, std::string& e) -> bool {
-                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
-                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
-                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
-                } loop_prompt_phase;
                 strata::core::progress_at("reading the prompt (pipelined verify windows), from token", a);
                 if (!pl_prepare(e)) return false;
                 for (int par = 0; par < 2; ++par) PV[0][par]->set_head_sampling(false);   // reaches stage 1 (set_next)
@@ -13623,10 +13616,6 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             };
             // tokens [a, b) through the windows: commit all of them, then give the draft layer their residuals
             auto read_windows = [&](int64_t a, int64_t b, std::string& e) -> bool {
-                struct LoopPromptPhase {   // Prompt-Split (Loop4-HC): these windows read prompt rows
-                    LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(true); }
-                    ~LoopPromptPhase() { strata::kernels::loop_set_prompt_phase(false); }
-                } loop_prompt_phase;
                 // (STRATA_LOGPOS reads every window's logits: the serial loop)
                 // the pipelined prompt read stays two-stage (three or more stages read serially; only the decode overlaps)
                 if (pipe && n_stages == 2 && pl_pw >= 1 && std::getenv("STRATA_LOGPOS") == nullptr) return read_windows_pl(a, b, e);
@@ -14073,6 +14062,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
                 }
             }
+            strata::kernels::loop_set_prompt_end(n);   // Prompt-Split (Loop4-HC): rows below n are prompt rows
             int64_t at = read_from;
             for (const int64_t to : cuts) {
                 if (to <= at) continue;
@@ -15742,6 +15732,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return -1;
                 }
                 const Clock::time_point tp0 = Clock::now();
+                strata::kernels::loop_set_prompt_end((int64_t) o.tokens.size());   // Prompt-Split (Loop4-HC)
                 if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
                     std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                     return -1;
@@ -16490,6 +16481,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
+        strata::kernels::loop_set_prompt_end((int64_t) o.tokens.size());   // Prompt-Split (Loop4-HC)
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;

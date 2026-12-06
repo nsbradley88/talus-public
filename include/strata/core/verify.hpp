@@ -506,7 +506,7 @@ private:
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float* R_ck_ = nullptr;   // the loop adapter's residual checkpoints: loop_ckpt_slots() slots of [max_t, hc_dim]
     size_t ck_stride_ = 0;    // floats between two checkpoint slots
-    int32_t* h_lmode_ = nullptr;  int32_t* m_lmode_ = nullptr;   // Prompt-Split: 1 while the window reads prompt rows
+    int32_t* h_lmode_ = nullptr;  int32_t* m_lmode_ = nullptr;   // Prompt-Split: per row, 1 = a prompt row
     float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // the loop adapter's GDN a/b LoRA scratch
     std::vector<int64_t> step_layer_;   ///< the window's step -> physical layer (one per layer; a loop adapter repeats its core)
     int64_t step_layer(int64_t step) const {

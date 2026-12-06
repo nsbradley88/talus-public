@@ -210,8 +210,8 @@ __global__ void __launch_bounds__(kThreads) depth_attn_kernel(AttnArgs a) {
 }
 
 // out = base + g1 * (s - base) + g2 * delta * rms(base) / rms(delta), per (row, stream).  `out` may alias `base`
-// (each thread rewrites only what it read).  prompt != nullptr && *prompt != 0: out = base (Prompt-Split: the bridges
-// are off on prompt rows; read on the device so that a captured graph serves both modes).  grid (hc, n)
+// (each thread rewrites only what it read).  prompt != nullptr && prompt[row] != 0: out = base (Prompt-Split: the
+// bridges are off on prompt rows; one flag per row, read on the device so that a captured graph serves both).  grid (hc, n)
 __global__ void __launch_bounds__(kThreads) combine_kernel(const float* base, const float* __restrict__ s,
                                                            const float* __restrict__ delta, const float* __restrict__ g1,
                                                            const float* __restrict__ g2, float* out,
@@ -219,7 +219,7 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(const float* base, co
     __shared__ float red[2 * kThreads];
     const int c = blockIdx.x, tid = threadIdx.x;
     const size_t off = ((size_t) blockIdx.y * (size_t) hc + (size_t) c) * (size_t) D;
-    if (prompt != nullptr && *prompt != 0) {
+    if (prompt != nullptr && prompt[blockIdx.y] != 0) {
         if (out != base)
             for (int d = tid; d < D; d += kThreads) out[off + d] = base[off + d];
         return;
@@ -240,12 +240,12 @@ __global__ void __launch_bounds__(kThreads) combine_kernel(const float* base, co
     }
 }
 
-// Prompt-Split's exit: R = m0 on prompt rows (*prompt != 0), else unchanged.  grid ceil(n / kThreads)
+// Prompt-Split's exit: R = m0 on prompt rows (prompt[row] != 0), else unchanged.  R, m0 [n_rows, row_len].
+// grid ceil(n_rows * row_len / kThreads)
 __global__ void prompt_exit_kernel(float* __restrict__ R, const float* __restrict__ m0, const int* __restrict__ prompt,
-                                   size_t n) {
-    if (*prompt == 0) return;
+                                   size_t n_rows, size_t row_len) {
     const size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x;
-    if (i < n) R[i] = m0[i];
+    if (i < n_rows * row_len && prompt[i / row_len] != 0) R[i] = m0[i];
 }
 
 inline void launch_depth_attn(const AttnArgs& a, cudaStream_t s) {
@@ -259,9 +259,11 @@ inline void launch_combine(const float* base, const float* sv, const float* delt
     combine_kernel<<<dim3((unsigned) hc, (unsigned) n), kThreads, 0, s>>>(base, sv, delta, g1, g2, out, prompt, D, hc, eps);
 }
 
-inline void launch_prompt_exit(float* R, const float* m0, const int* prompt, size_t n, cudaStream_t s) {
-    if (n == 0 || prompt == nullptr) return;
-    prompt_exit_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, s>>>(R, m0, prompt, n);
+inline void launch_prompt_exit(float* R, const float* m0, const int* prompt, size_t n_rows, size_t row_len,
+                               cudaStream_t s) {
+    if (n_rows == 0 || prompt == nullptr) return;
+    const size_t n = n_rows * row_len;
+    prompt_exit_kernel<<<(unsigned) ((n + kThreads - 1) / kThreads), kThreads, 0, s>>>(R, m0, prompt, n_rows, row_len);
 }
 
 }  // namespace loop4hc
