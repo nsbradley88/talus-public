@@ -4,6 +4,7 @@
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -598,7 +599,7 @@ bool MtpDrafter::setup_coupled(std::string& err) {
 }
 
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
-    if (g_qwen4exp_p4_mtp_ops.set_draft_sampling != nullptr &&   // ---- qwen4exp-p4
+    if (!strata::kernels::loop_adapter().loaded() && g_qwen4exp_p4_mtp_ops.set_draft_sampling != nullptr &&   // ---- qwen4exp-p4
         g_qwen4exp_p4_mtp_ops.set_draft_sampling(g_qwen4exp_p4_mtp_ops.user, this, &sp) > 0)
         return;
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f && sp.temperature >= spec_min_temp();
@@ -608,7 +609,7 @@ void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
 }
 
 void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t next) {
-    if (g_qwen4exp_p4_mtp_ops.set_draft_history != nullptr &&   // ---- qwen4exp-p4
+    if (!strata::kernels::loop_adapter().loaded() && g_qwen4exp_p4_mtp_ops.set_draft_history != nullptr &&   // ---- qwen4exp-p4
         g_qwen4exp_p4_mtp_ops.set_draft_history(g_qwen4exp_p4_mtp_ops.user, this, tail, n_tail, next) > 0)
         return;
     if (!coupled_active_) return;
@@ -1378,7 +1379,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
 #endif
-    if (g_qwen4exp_p4_mtp_ops.prefill != nullptr) {   // ---- qwen4exp-p4
+    if (!strata::kernels::loop_adapter().loaded() && g_qwen4exp_p4_mtp_ops.prefill != nullptr) {   // ---- qwen4exp-p4
         char eb[512] = "";
         const int rc = g_qwen4exp_p4_mtp_ops.prefill(g_qwen4exp_p4_mtp_ops.user, this, R_rows, next_tokens, n, cell0, sync ? 1 : 0,
                                                    eb, sizeof eb);
@@ -1542,7 +1543,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         return true;
     }
 #endif
-    if (g_qwen4exp_p4_mtp_ops.draft != nullptr) {   // ---- qwen4exp-p4
+    if (!strata::kernels::loop_adapter().loaded() && g_qwen4exp_p4_mtp_ops.draft != nullptr) {   // ---- qwen4exp-p4
         char eb[512] = "";
         const int rc = g_qwen4exp_p4_mtp_ops.draft(g_qwen4exp_p4_mtp_ops.user, this, T, tokens, p, a, drafts, probs, min_p,
                                                  n_drafts, eb, sizeof eb);

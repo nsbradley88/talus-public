@@ -26,6 +26,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"   // kVerifyMaxT sizes the per-width tables below
 
@@ -485,7 +486,8 @@ private:
     bool commit_pending_ = false;
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
-    FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)
+    FlagSet flag_sets_[2 * 160 * 2] = {};                         // host-function arguments, one per (step, group); a looped
+                                                                  // adapter runs up to 48 + 16 * 7 = 160 steps per window
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
     int32_t* h_plan_ = nullptr;  int32_t* m_plan_ = nullptr;     // counts | start | dst | tok | ptr (as int32 pairs)
@@ -502,6 +504,15 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float* R_ck_ = nullptr;   // the loop adapter's residual checkpoints: loop_ckpt_slots() slots of [max_t, hc_dim]
+    size_t ck_stride_ = 0;    // floats between two checkpoint slots
+    int32_t* h_lmode_ = nullptr;  int32_t* m_lmode_ = nullptr;   // Prompt-Split: per row, 1 = a prompt row
+    float *ab_alpha_ = nullptr, *ab_beta_ = nullptr;                     // the loop adapter's GDN a/b LoRA scratch
+    std::vector<int64_t> step_layer_;   ///< the window's step -> physical layer (one per layer; a loop adapter repeats its core)
+    int64_t step_layer(int64_t step) const {
+        return step >= 0 && (size_t) step < step_layer_.size() ? step_layer_[(size_t) step] : lb_ + step;
+    }
+    int64_t n_steps() const { return step_layer_.empty() ? le_ - lb_ : (int64_t) step_layer_.size(); }
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

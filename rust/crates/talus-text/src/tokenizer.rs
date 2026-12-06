@@ -62,7 +62,8 @@ pub const GPT2_PATTERN: &str =
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
-        "qwen35" | "default" | "" => Ok(&[QWEN35_PATTERN]),
+        // llama.cpp maps "qwen4" (Qwen4-35B-A3B) to the same pre-tokenizer as "qwen35"
+        "qwen35" | "qwen4" | "default" | "" => Ok(&[QWEN35_PATTERN]),
         "laguna" => Ok(&LAGUNA_PATTERNS),
         "qwen2" => Ok(&[QWEN2_PATTERN]),
         "glm4" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
@@ -228,6 +229,26 @@ impl Tokenizer {
         let mut token_type = token_type.unwrap_or_else(|| vec![1; tokens.len()]);
         if token_type.len() < tokens.len() {
             token_type.resize(tokens.len(), 1);
+        }
+        // Qwen4-35B-A3B (`qwen4`): its GGUF marks the reasoning and tool tags CONTROL; Flash-Next's (the same
+        // vocabulary) marks them USER_DEFINED.  Detokenizing skips CONTROL tokens, so the think / tool-call parsers
+        // would never see `</think>` or `<tool_call>`: they are USER_DEFINED here, as Flash-Next has them.
+        if pre == "qwen4" {
+            for (i, t) in tokens.iter().enumerate() {
+                if token_type[i] == 3
+                    && matches!(
+                        t.as_str(),
+                        "<think>"
+                            | "</think>"
+                            | "<tool_call>"
+                            | "</tool_call>"
+                            | "<tool_response>"
+                            | "</tool_response>"
+                    )
+                {
+                    token_type[i] = 4;
+                }
+            }
         }
 
         let add_bos_token = special_ids
@@ -600,6 +621,13 @@ impl Tokenizer {
         }
         if piece.len() == 1 {
             return self.vocab.get(&mapped).copied().into_iter().collect();
+        }
+        // ignore_merges (llama.cpp `vocab.get_ignore_merges()`): a pre-token piece that is itself a vocabulary token
+        // is that token, without running BPE.  `qwen4` (Qwen4-35B-A3B) is qwen35's split rule with this on.
+        if self.pre == "qwen4" {
+            if let Some(&id) = self.vocab.get(&mapped) {
+                return vec![id];
+            }
         }
         if let Ok(cache) = self.bpe_cache.read() {
             if let Some(hit) = cache.map.get(&mapped) {

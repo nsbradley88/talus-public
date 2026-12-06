@@ -760,7 +760,11 @@ pub fn exec_args(orig: &[String], config: &Path) -> Vec<String> {
             | "--kv-Auto"
             | "--expert-cache"
             | "--expert-slots"
-            | "--resident-budget-gib" => {
+            | "--resident-budget-gib"
+            | "--loop-adapter"
+            | "--loop-passes"
+            | "--loop-cd-omega"
+            | "--loop-prompt-split" => {
                 i += 2;
                 continue;
             }

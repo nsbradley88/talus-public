@@ -230,21 +230,22 @@ inline bool meta_i64s(const GgufFile& m, const std::string& key, std::vector<int
 }
 
 /// The reference model: Qwen3.8-Flash-Next as its GGUF describes it (the values the engine hard-coded before
-/// descriptions existed - model_desc_test compares a real file against this).
+/// descriptions existed - model_desc_test compares a real file against this); in a TALUS_QWEN4EXP_SHAPE=1 build,
+/// Qwen4-35B-A3B's trunk (the MTP drafter takes its geometry from here).
 inline ModelGeometry reference() {
     ModelGeometry g;
     g.arch = caps::kArch;
-    g.n_embd = 2560;
-    g.n_layers = 48;
+    g.n_embd = caps::kEmbd;
+    g.n_layers = caps::kLayers;
     g.qsa_interval = 4;
     for (int64_t l = 0; l < g.n_layers; ++l) g.layer_kind.push_back(l % 4 == 3 ? LayerKind::Qsa : LayerKind::Gdn);
     g.ssm_state_size = 128;
     g.ssm_k_heads = 16;
-    g.ssm_v_heads = 48;
+    g.ssm_v_heads = caps::kSsmVHeads;
     g.ssm_d_conv = 4;
-    g.ssm_value_dim = 6144;
-    g.ssm_conv_channels = 10240;
-    g.n_head = 24;
+    g.ssm_value_dim = caps::kSsmValueDim;
+    g.ssm_conv_channels = caps::kSsmConvChannels;
+    g.n_head = caps::kHead;
     g.n_head_kv = 2;
     g.head_dim = 256;
     g.head_dim_v = 256;
@@ -258,13 +259,13 @@ inline ModelGeometry reference() {
     g.rope_freq_base = 1e7;
     g.rope_sections[0] = 11; g.rope_sections[1] = 11; g.rope_sections[2] = 10; g.rope_sections[3] = 0;
     g.hc = 4;
-    g.hc_lr = 320;
-    g.n_expert = 512;
-    g.n_expert_used = 10;
-    g.n_ff = 640;
-    g.n_ff_shexp = 640;
+    g.hc_lr = caps::kHcLr;
+    g.n_expert = caps::kShape == 1 ? 256 : 512;
+    g.n_expert_used = caps::kExpertUsed;
+    g.n_ff = caps::kFf;
+    g.n_ff_shexp = caps::kFf;
     g.n_vocab = 248320;
-    g.n_ctx_train = 262144;
+    g.n_ctx_train = caps::kShape == 1 ? 1048576 : 262144;
     g.ple_layers = {1};
     g.ple_conv_kernel = 4;
     g.image_token_id = 248056;

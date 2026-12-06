@@ -25,6 +25,11 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}" TALUS_VERSION="${TALUS_VERSION}")
+# The qwen4exp shape the kernels are compiled for (include/strata/arch/qwen4exp_caps.hpp): 0 = Qwen3.8-Flash-Next,
+# 1 = Qwen4-35B-A3B.  One library runs one shape; the engine refuses a model of the other one at load.
+set(TALUS_QWEN4EXP_SHAPE 0 CACHE STRING "qwen4exp kernel shape: 0 = Qwen3.8-Flash-Next, 1 = Qwen4-35B-A3B")
+set_property(CACHE TALUS_QWEN4EXP_SHAPE PROPERTY STRINGS 0 1)
+add_compile_definitions(TALUS_QWEN4EXP_SHAPE=${TALUS_QWEN4EXP_SHAPE})
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -393,6 +398,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fnp_qsa_tile_attn.cu
@@ -406,6 +412,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # the loop adapter's prompt-path FP32 products (src/kernels/cuda/loop_adapter.cu)
+  target_link_libraries(strata_kernels PRIVATE ${_strata_gpu_blas_target})
   # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
   # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)

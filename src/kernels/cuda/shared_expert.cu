@@ -19,6 +19,7 @@
 // BF16 path affects only the scalar gate: it reads the original F32 input and uses pinned CUDA MMVF plus
 // an FP32 sigmoid. Native projection overrides independently select CUDA Q8_1 MMVQ and FP32 SwiGLU.
 #include "strata/kernels/shared_expert.hpp"
+#include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -213,8 +214,12 @@ bool fused_swiglu_q81_enabled() {
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse, int loop_pass,
+                         int64_t loop_layer) {
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
+    // the loop adapter's shared-expert LoRAs for (pass, layer): never set unless an adapter is loaded
+    const bool has_sh_lora =
+        loop_pass >= 0 && loop_layer >= 0 && kernels::loop_adapter().has_sh_lora(loop_pass, loop_layer);
     // 1..16 rows (a Flash-Next copy window); the projections are native_mmvq's columns (bitwise across column
     // counts), the gate's BF16 rows run as calls of <= 8 rows (bf16_gemv_fp32_mmvf_multi's limit)
     if (n_tok > 16) {   // 17..32 rows in two calls of <= 16 (row-wise; q8_1 scratch rewritten per call)
@@ -223,10 +228,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         const char* xr = static_cast<const char*>(x_q8_1_ready);
         NativeSharedWeights nw2 = nw;   // the descriptor's q8_1, when it has one, is the window's: the second call's rows start at a
         if (nw.x_q8_1) nw2.x_q8_1 = static_cast<const char*>(nw.x_q8_1) + a * fb;
-        shared_expert_multi(a, x, x_bf16, nw, gate_inp_bf16, gate, up, g, out, n_embd, n_ff, stream, xr, lfuse);
+        shared_expert_multi(a, x, x_bf16, nw, gate_inp_bf16, gate, up, g, out, n_embd, n_ff, stream, xr, lfuse,
+                            loop_pass, loop_layer);
         shared_expert_multi(n_tok - a, x + (size_t) a * n_embd, x_bf16 ? x_bf16 + (size_t) a * n_embd : nullptr, nw2, gate_inp_bf16,
                             gate + (size_t) a * n_ff, up + (size_t) a * n_ff, g + a, out + (size_t) a * n_embd, n_embd, n_ff, stream,
-                            xr ? xr + a * fb : nullptr, lfuse);
+                            xr ? xr + a * fb : nullptr, lfuse, loop_pass, loop_layer);
         return;
     }
     if (n_tok < 1 || n_tok > 16 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
@@ -244,14 +250,22 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
+    using kernels::LoopTarget;
+    if (has_sh_lora) {   // the LoRAs read the FP32 input and add to the raw gate / up projections
+        kernels::loop_lora_add(x, (int) n_embd, gate, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShGate, n_tok, stream);
+        kernels::loop_lora_add(x, (int) n_embd, up, (int) n_ff, loop_pass, loop_layer, LoopTarget::kShUp, n_tok, stream);
+    }
+    const bool has_down_lora = has_sh_lora && kernels::loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled()) {
+    if (fused_swiglu_q81_enabled() && !has_down_lora) {   // the down LoRA needs the FP32 SwiGLU output kept in `gate`
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (has_down_lora)
+        kernels::loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));

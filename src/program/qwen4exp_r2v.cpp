@@ -10,6 +10,7 @@
 //
 // TALUS_FN_R2V_CHECK=1: before each Rust init / load / bind, the C++ body runs on a scratch object and the two layouts
 // are compared buffer by buffer (offsets in the arena, sizes, scalars, the uploaded weights' bytes).
+#include "strata/kernels/loop_adapter.hpp"
 #include "talus_qwen4exp_kernels.h"
 
 #include "strata/core/coupled_draft.hpp"
@@ -663,7 +664,7 @@ bool qwen4exp_r2v_ver_reference(Verifier& v, const WeightTable& wt, const ModelG
     return Qwen4expR2vAccess::ver_reference(v, wt, g, ss, hits, head, max_t);
 }
 int qwen4exp_r2v_ver_init(Verifier& v, bool check, std::string& err) {
-    if (g_ops.ver_init == nullptr || g_bypass) return 0;
+    if (g_ops.ver_init == nullptr || g_bypass || strata::kernels::loop_adapter().loaded()) return 0;   // the loop: C++
     char eb[512] = {0};
     const int rc = g_ops.ver_init(g_ops.user, &v, eb, sizeof eb);
     if (rc < 0) err = eb;
@@ -671,7 +672,7 @@ int qwen4exp_r2v_ver_init(Verifier& v, bool check, std::string& err) {
     return rc;
 }
 int qwen4exp_r2v_ver_bias(Verifier& v, const std::vector<float>& bias, std::string& err) {
-    if (g_ops.ver_set_logit_bias == nullptr || g_bypass) return 0;
+    if (g_ops.ver_set_logit_bias == nullptr || g_bypass || strata::kernels::loop_adapter().loaded()) return 0;   // the loop: C++
     char eb[512] = {0};
     const int rc = g_ops.ver_set_logit_bias(g_ops.user, &v, bias.data(), (int64_t) bias.size(), eb, sizeof eb);
     if (rc < 0) err = eb;
@@ -682,7 +683,7 @@ bool qwen4exp_r2v_mtp_reference(MtpDrafter& m, const std::string& rt_dir, const 
     return Qwen4expR2vAccess::mtp_reference(m, rt_dir, g, ss, max_t, window, shared);
 }
 int qwen4exp_r2v_mtp_load(MtpDrafter& m, int64_t window, bool check, std::string& err) {
-    if (g_ops.mtp_load == nullptr || g_bypass) return 0;
+    if (g_ops.mtp_load == nullptr || g_bypass || strata::kernels::loop_adapter().loaded()) return 0;   // the loop: C++
     char eb[512] = {0};
     const int rc = g_ops.mtp_load(g_ops.user, &m, window, eb, sizeof eb);
     if (rc < 0) err = eb;
@@ -695,7 +696,7 @@ bool qwen4exp_r2v_bind_reference(MtpDrafter& m, const WeightTable& wt, const Nat
     return Qwen4expR2vAccess::bind_reference(m, wt, head, window_R, shared);
 }
 int qwen4exp_r2v_mtp_bind(MtpDrafter& m, bool check, std::string& err) {
-    if (g_ops.mtp_bind == nullptr || g_bypass) return 0;
+    if (g_ops.mtp_bind == nullptr || g_bypass || strata::kernels::loop_adapter().loaded()) return 0;   // the loop: C++
     char eb[512] = {0};
     const int rc = g_ops.mtp_bind(g_ops.user, &m, eb, sizeof eb);
     if (rc < 0) err = eb;
