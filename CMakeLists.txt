@@ -25,6 +25,11 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}" TALUS_VERSION="${TALUS_VERSION}")
+# The qwen4exp shape the kernels are compiled for (include/strata/arch/qwen4exp_caps.hpp): 0 = Qwen3.8-Flash-Next,
+# 1 = Qwen4-35B-A3B.  One library runs one shape; the engine refuses a model of the other one at load.
+set(TALUS_QWEN4EXP_SHAPE 0 CACHE STRING "qwen4exp kernel shape: 0 = Qwen3.8-Flash-Next, 1 = Qwen4-35B-A3B")
+set_property(CACHE TALUS_QWEN4EXP_SHAPE PROPERTY STRINGS 0 1)
+add_compile_definitions(TALUS_QWEN4EXP_SHAPE=${TALUS_QWEN4EXP_SHAPE})
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")

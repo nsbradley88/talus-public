@@ -32,10 +32,11 @@ namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
 inline constexpr int NG_N_EMBD = (int) strata::arch::qwen4exp::kEmbd;   // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+inline constexpr int PLE_HEAD_DIM = (int) strata::arch::qwen4exp::kPleHeadDim;   // qwen4exp.embedding_length_per_layer_input (160 | 128)
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
+static_assert(PLE_N_HEADS * PLE_HEAD_DIM == NG_N_EMBD, "the 16 gathered rows make one n_embd row");
 inline constexpr int PLE_CONV_KERNEL = (int) strata::arch::qwen4exp::kPleConv;   // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = (int) strata::arch::qwen4exp::kHc;   // hyper_connection.count
@@ -46,7 +47,7 @@ inline constexpr float NG_RMS_EPS = strata::arch::qwen4exp::kRmsEps;
 
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
-inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
+inline constexpr uint64_t PLE_TABLE_ROWS = strata::arch::qwen4exp::kShape == 1 ? 160003584ull : 320001536ull;
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)

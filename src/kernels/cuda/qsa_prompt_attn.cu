@@ -1,4 +1,5 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
+#include "strata/arch/qwen4exp_caps.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
@@ -21,7 +22,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+constexpr int G = (int) strata::arch::qwen4exp::kGqa;             // query heads per KV head
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
 #define D1_CH 32

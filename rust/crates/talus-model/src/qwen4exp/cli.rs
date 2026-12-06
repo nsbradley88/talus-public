@@ -84,6 +84,11 @@ pub fn use_rust_engine<S: AsRef<str>>(argv: &[S]) -> bool {
     if argv.iter().any(|a| a.as_ref() == "--cpp-engine") {
         return false;
     }
+    // The pure-Rust data plane sizes its buffers for Qwen3.8-Flash-Next (prefill/setup.rs and friends); a kernel
+    // library built for another shape (Qwen4-35B-A3B, TALUS_QWEN4EXP_SHAPE=1) runs on the C++ data plane.
+    if crate::qwen4exp::ffi::compiled_shape() != 0 {
+        return false;
+    }
     if let Ok(v) = std::env::var("TALUS_FN_CPP") {
         let trimmed = v.trim();
         if !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false") {

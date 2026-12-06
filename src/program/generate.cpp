@@ -17527,6 +17527,11 @@ extern "C" int tk_qwen4exp_run_with_rust_driver(
     }
 }
 
+// The qwen4exp shape this library's kernels are compiled for (include/strata/arch/qwen4exp_caps.hpp): 0 =
+// Qwen3.8-Flash-Next, 1 = Qwen4-35B-A3B.  The Rust host's pure-Rust data plane is written for shape 0 and falls
+// back to the C++ data plane for any other.
+extern "C" int tk_qwen4exp_compiled_shape(void) { return TALUS_QWEN4EXP_SHAPE; }
+
 extern "C" void tk_qwen4exp_request_stop(void) {
     if (std::atomic<bool>* p = g_qwen4exp_active_stop.load(std::memory_order_acquire)) {
         p->store(true, std::memory_order_release);
