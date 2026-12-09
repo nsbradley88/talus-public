@@ -26,7 +26,10 @@ mkdir -p "$S"
 export TMPDIR="$S" TMP="$S" TEMP="$S"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-# Needs: rustup (the pinned toolchain installs itself), cargo-deny (below), util-linux `script` (installer colour test).
+# Needs: rustup (the pinned toolchain installs itself), cargo-deny (below), util-linux `script` (installer colour test),
+# a C++17 compiler, git, and for two test groups: strace (the SWE audit tests; TALUS_SKIP_STRACE_TESTS=1 skips them on
+# purpose) and python3 with jinja2 (the Python/Rust server parity test; TALUS_SKIP_PY_PARITY=1 skips it on purpose).
+# Debian/Ubuntu: apt-get install build-essential git util-linux strace python3 python3-jinja2
 # cargo-deny (license gate) is a separate install; say how instead of failing on "no such command"
 DENY_VERSION=0.20.2
 if ! cargo deny --version >/dev/null 2>&1; then
@@ -51,9 +54,14 @@ cargo deny check licenses
 # including the --mtp-q4 head, plus negative controls that must fail. Exit status non-zero on any failed case.
 CXX_BIN="${CXX:-c++}"
 command -v "$CXX_BIN" >/dev/null || { echo "ci.sh: no C++ compiler ($CXX_BIN) for spec_prob_test; set CXX" >&2; exit 1; }
-"$CXX_BIN" -O2 -std=c++17 -I"$SCRIPT_DIR/../include" "$SCRIPT_DIR/../src/core/spec_prob_test.cpp" -o "$TMPDIR/spec_prob_test"
-"$TMPDIR/spec_prob_test" > "$TMPDIR/spec_prob_test.out" || { cat "$TMPDIR/spec_prob_test.out"; exit 1; }
-tail -1 "$TMPDIR/spec_prob_test.out"
+SPEC_PROB_TEST="$SCRIPT_DIR/../src/core/spec_prob_test.cpp"
+if [ -f "$SPEC_PROB_TEST" ]; then
+  "$CXX_BIN" -O2 -std=c++17 -I"$SCRIPT_DIR/../include" "$SPEC_PROB_TEST" -o "$TMPDIR/spec_prob_test"
+  "$TMPDIR/spec_prob_test" > "$TMPDIR/spec_prob_test.out" || { cat "$TMPDIR/spec_prob_test.out"; exit 1; }
+  tail -1 "$TMPDIR/spec_prob_test.out"
+else
+  echo "ci.sh: SKIP spec_prob_test: src/core/spec_prob_test.cpp is not in this tree"
+fi
 "$SCRIPT_DIR/../tests/install/no-color.sh"
 "$SCRIPT_DIR/../tests/install/build-error.sh"
 "$SCRIPT_DIR/../tests/install/src-manifest.sh"

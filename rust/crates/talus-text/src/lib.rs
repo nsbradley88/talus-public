@@ -22,8 +22,8 @@ pub use template::{
 };
 pub use tokenizer::{
     bytes_to_unicode, pre_patterns, read_gguf_tokenizer_metadata, Detokenizer,
-    GgufTokenizerMetadata, Tokenizer, TokenizerError, GLM4_PATTERN, GPT2_PATTERN, LAGUNA_PATTERNS,
-    QWEN2_PATTERN, QWEN35_PATTERN,
+    GgufTokenizerMetadata, Tokenizer, TokenizerError, DEEPSEEK_V3_PATTERNS, GLM4_PATTERN,
+    GPT2_PATTERN, LAGUNA_PATTERNS, QWEN2_PATTERN, QWEN35_PATTERN,
 };
 
 pub const CRATE_NAME: &str = "talus-text";

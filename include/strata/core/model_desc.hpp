@@ -268,6 +268,28 @@ inline ModelGeometry reference() {
     g.ple_layers = {1};
     g.ple_conv_kernel = 4;
     g.image_token_id = 248056;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // the Qwen4-35B-A3B build: its reference is the compiled shape (also the in-file MTP block's, which the drafter
+    // loads with: generate.cpp `draft_geometry = model_reference(arch)`)
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.layer_kind.clear();
+    for (int64_t l = 0; l < g.n_layers; ++l) g.layer_kind.push_back(l % 4 == 3 ? LayerKind::Qsa : LayerKind::Gdn);
+    g.ssm_v_heads = 32;
+    g.ssm_value_dim = 4096;
+    g.ssm_conv_channels = 8192;
+    g.n_head = 16;
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.n_ff_shexp = 512;
+    g.n_ctx_train = 1048576;
+    g.n_mtp_layers = 1;
+#endif
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     return g;
 }
 
@@ -323,13 +345,35 @@ inline bool describe(const GgufFile& m, ModelGeometry& g, std::string& err) {
         err = p + "block_count = " + std::to_string(g.n_layers) + " is not a layer count";
         return false;
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // An in-file MTP block (Qwen4-35B-A3B: blk.40, nextn.*) is counted in block_count but is not trunk: the trunk is
+    // block_count - nextn_predict_layers, the MTP blocks follow it.  FN's GGUF has no such key (its MTP is a runtime
+    // directory), so its trunk stays block_count.
+    const int64_t block_count = g.n_layers;
+    g.n_mtp_layers = 0;
+    meta_i64(m, p + "nextn_predict_layers", g.n_mtp_layers);
+    if (g.n_mtp_layers < 0 || g.n_mtp_layers >= block_count) {
+        err = p + "nextn_predict_layers = " + std::to_string(g.n_mtp_layers) + " is not smaller than block_count";
+        return false;
+    }
+    g.n_layers = block_count - g.n_mtp_layers;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     // THE LAYER TYPES.  The file says it twice: `full_attention_interval` and `attention.compress_ratios` (one
     // entry per layer, nonzero on the attention layers).  Both are read, and they must agree.
     int64_t interval = 0;
     const bool have_interval = meta_i64(m, p + "full_attention_interval", interval);
     std::vector<int64_t> ratios;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // one entry per layer of the FILE (block_count): the MTP blocks' entries follow the trunk's and are not read here
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const bool have_ratios = meta_i64s(m, p + "attention.compress_ratios", ratios) &&
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                             ((int64_t) ratios.size() == g.n_layers || (int64_t) ratios.size() == block_count);
+#else
                              (int64_t) ratios.size() == g.n_layers;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     if (have_interval && interval < 1) {
         err = p + "full_attention_interval = " + std::to_string(interval) + " is not an interval";
         return false;

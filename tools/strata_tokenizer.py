@@ -93,12 +93,15 @@ GLM4_PATTERN = (
 # GGUF `tokenizer.ggml.pre` -> the regex stages (each stage splits the previous stage's pieces)
 PRE_PATTERNS = {
     "qwen35": (QWEN35_PATTERN,),
+    "qwen4": (QWEN35_PATTERN,),   # Qwen4-35B-A3B: llama.cpp maps qwen4 to the QWEN35 regex + ignore_merges
     "qwen2": (LAGUNA_PATTERNS[1],),
     "laguna": LAGUNA_PATTERNS,
     "glm4": (GLM4_PATTERN,),
     "glm5": (GLM4_PATTERN,),
 }
-IGNORE_MERGES = {"glm4", "glm5"}
+IGNORE_MERGES = {"glm4", "glm5", "qwen4"}
+# reasoning / tool-call markers that must render in decoded text (see Tokenizer.from_gguf, pre "qwen4")
+STRUCTURAL_TOKENS = ("<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>")
 
 
 class Tokenizer:
@@ -177,9 +180,20 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tokens = list(md["tokenizer.ggml.tokens"])
+        types = list(md.get("tokenizer.ggml.token_type") or []) or None
+        pre = md.get("tokenizer.ggml.pre", "qwen35")
+        if types and pre == "qwen4":
+            # Qwen4-35B-A3B's GGUF marks the reasoning and tool-call markers CONTROL (3); Qwen3.8-Flash-Next's, with the
+            # same vocabulary, marks them USER_DEFINED (4). A control token is not rendered in decoded text, so the
+            # server would never see </think> or <tool_call> in the model's output (no reasoning split, no tool calls).
+            # Mark them as Flash-Next does.
+            index = {t: k for k, t in enumerate(tokens) if t in STRUCTURAL_TOKENS}
+            for name in STRUCTURAL_TOKENS:
+                i = index.get(name, -1)
+                if i >= 0 and types[i] == 3:
+                    types[i] = 4
+        return cls(tokens, list(md["tokenizer.ggml.merges"]), types, pre, special)
 
     # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:

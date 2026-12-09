@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Qwen4-35B-A3B (fused projection pairs presented with Flash-Next's split names); off in the default build
+qwen4_35b = []
+
 [dependencies]
 talus-core-api = { path = "../talus-core-api" }

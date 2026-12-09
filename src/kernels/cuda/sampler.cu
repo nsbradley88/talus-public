@@ -695,7 +695,17 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 /// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
 __global__ void __launch_bounds__(kSplitWarps * 32)
 sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand,
+                          const SamplerParams* __restrict__ kp = nullptr) {
+    // q4-mtp (verify owner, for the drafter's spec_draft_sample): `kp` = the request's device-side params; only
+    // their sampled_k(top_k) first entries of each list are ever merged, so the rounds stop there and the list is
+    // padded with sentinels up to its stride `k` - the entries that are produced are the same rounds' (bitwise)
+    const int k_stride = k;
+    if (kp != nullptr) { const int kk = sampled_k(kp->top_k, n_vocab); if (kk < k) k = kk; }
+#else
                           int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const int t = blockIdx.y;
     const float* l = logits + (size_t) t * n_vocab;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
@@ -767,10 +777,18 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
     __syncthreads();
     if (warp == 0) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k_stride;
+#else
         int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
             if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
         });
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        for (int r = k + lane; r < k_stride; r += 32) dst[r] = make_int2(n_vocab, (int) 0xff800000u);   // (kp) pad
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     }
 }
 
@@ -934,6 +952,22 @@ __device__ int sampled_probs_warp(const float* sel_logit, int k, const SamplerPa
     return n_keep;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// ---- STRATA_SPEC_DUMP=<file> (diagnostic, drafter/acceptance track ): the raw top-k lists of every
+// verify row (target, after penalties, before the chain) and of every MTP draft (draft head, before the chain), so the
+// acceptance of other draft policies (draft temperature, multi-candidate, adaptive depth) can be computed offline.
+// Off (g_sd_on = 0) the kernels only read one flag.
+constexpr int kSdMaxDraft = 16;
+__device__ int g_sd_on = 0;
+__device__ int g_sd_draft_k[kSdMaxDraft];
+__device__ int g_sd_draft_id[kSdMaxDraft * kSelMax];
+__device__ float g_sd_draft_logit[kSdMaxDraft * kSelMax];
+__device__ int g_sd_row_k[kSplitMaxRows];
+__device__ int g_sd_row_id[kSplitMaxRows * kSelMax];
+__device__ float g_sd_row_logit[kSplitMaxRows * kSelMax];
+
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 /// The drafter's last kernel in probabilistic mode (replaces `coupled_merge_kernel`): the merge of the draft head's
 /// block lists, the chain's distribution q over them, ONE draw from q with the drafter's own Philox stream
 /// (counter = the verifying row's position | kSpecCtrDraft - not the verifier's uniform), and q itself - the
@@ -960,6 +994,17 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
         if (lane == 0) { sel_ids[i] = id < nv ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (g_sd_on && j >= 0 && j < kSdMaxDraft) {   // STRATA_SPEC_DUMP: the draft head's raw list (token ids)
+        for (int i = lane; i < k; i += 32) {
+            const int s = sel_ids[i];
+            g_sd_draft_id[j * kSelMax + i] = sub_to_id != nullptr ? sub_to_id[s] : s;
+            g_sd_draft_logit[j * kSelMax + i] = sel_logit[i];
+        }
+        if (lane == 0) g_sd_draft_k[j] = k;
+    }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     int n_keep = 1;
     if (p.greedy || p.temperature <= 0.0f) {   // never launched for greedy requests; the argmax as a point mass
         if (lane == 0) { pick[0] = 0; prob[0] = 1.0f; ex[0] = 1.0; }
@@ -980,6 +1025,16 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
             prob[0] = n_keep > 0 ? (float) ex[gate_pick ? pi : 0] : 1.0f;
         }
         __syncwarp();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (gate_pick == 2) {   // STRATA_SPEC_CUM: the gate value is the top probability of the request's own chain
+            // (its temperature, not scaled by STRATA_SPEC_PROB_DT) over the same top-k list; q (ex) is untouched
+            __shared__ double ex1[kSelMax];
+            const int n1 = sampled_probs_warp(sel_logit, k, *dp, ex1);
+            if (lane == 0) prob[0] = n1 > 0 ? (float) ex1[0] : 1.0f;
+            __syncwarp();
+        }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     }
     // q's list in token ids (the subset's index mapped back), -1 after the last entry
     for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
@@ -1025,6 +1080,13 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
         if (lane == 0) { sel_ids[i] = id < n_vocab ? id : 0; sel_logit[i] = v; }
     });
     __syncwarp();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (g_sd_on && t < kSplitMaxRows) {   // STRATA_SPEC_DUMP: the row's raw list
+        for (int i = lane; i < k; i += 32) { g_sd_row_id[t * kSelMax + i] = sel_ids[i]; g_sd_row_logit[t * kSelMax + i] = sel_logit[i]; }
+        if (lane == 0) g_sd_row_k[t] = k;
+    }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const int n_keep = sampled_probs_warp(sel_logit, k, p, ex);
     const uint64_t pos = p.counter + (uint64_t) t;
     const int d = t < T - 1 ? dtok[t] : -1;
@@ -1344,6 +1406,71 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 }
 
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// STRATA_SPEC_DUMP=<file>: one record per probabilistic verify window (synchronous: a diagnostic, never timed).
+///   int32 magic 0x31445053 ('SPD1'), T, n_q, k; uint64 seed, counter; float temperature, top_p, min_p, dt (STRATA_SPEC_PROB_DT);
+///   int32 dtok[T-1], out[T];
+///   rows t < T: int32 k_t, int32 id[k_t], float logit[k_t]          (target, raw, after penalties)
+///   drafts j < n_q: int32 k_j, int32 id[k_j], float logit[k_j]      (draft head, raw, its own vocab mapped to ids)
+/// The q lists the verifier used are qbuf (rows < n_q) and are written too: int32 id[64], float q[64] per draft.
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#define SD_FROM_SYMBOL(dst, sym, n) hipMemcpyFromSymbol((dst), HIP_SYMBOL(sym), (n), 0, hipMemcpyDeviceToHost)
+#else
+#define SD_FROM_SYMBOL(dst, sym, n) cudaMemcpyFromSymbol((dst), sym, (n))
+#endif
+static FILE* spec_dump_file() {
+    static FILE* f = [] () -> FILE* {
+        const char* e = std::getenv("STRATA_SPEC_DUMP");
+        if (e == nullptr || *e == 0) return nullptr;
+        FILE* fp = std::fopen(e, "ab");
+        if (fp == nullptr) { std::fprintf(stderr, "STRATA_SPEC_DUMP: cannot open %s\n", e); return nullptr; }
+        const int one = 1;
+        cudaMemcpyToSymbol(g_sd_on, &one, sizeof(int));
+        std::fprintf(stderr, "STRATA_SPEC_DUMP: writing %s\n", e);
+        return fp;
+    }();
+    return f;
+}
+
+static void spec_dump_window(const SamplerParams& p, int k, int T, const int32_t* dtok, const int32_t* qbuf, int n_q,
+                             const int* out, void* stream) {
+    FILE* f = spec_dump_file();
+    if (f == nullptr) return;
+    cudaStreamSynchronize((cudaStream_t) stream);
+    std::vector<int32_t> dt((size_t) (T > 1 ? T - 1 : 0)), o((size_t) T);
+    if (T > 1) cudaMemcpy(dt.data(), dtok, dt.size() * 4, cudaMemcpyDefault);
+    cudaMemcpy(o.data(), out, o.size() * 4, cudaMemcpyDefault);
+    const int nr = T < kSplitMaxRows ? T : kSplitMaxRows, nd = n_q < kSdMaxDraft ? (n_q > 0 ? n_q : 0) : kSdMaxDraft;
+    std::vector<int> rk(nr), ri((size_t) nr * kSelMax), dk(kSdMaxDraft), di((size_t) kSdMaxDraft * kSelMax);
+    std::vector<float> rl((size_t) nr * kSelMax), dl((size_t) kSdMaxDraft * kSelMax);
+    SD_FROM_SYMBOL(rk.data(), g_sd_row_k, rk.size() * 4);
+    SD_FROM_SYMBOL(ri.data(), g_sd_row_id, ri.size() * 4);
+    SD_FROM_SYMBOL(rl.data(), g_sd_row_logit, rl.size() * 4);
+    SD_FROM_SYMBOL(dk.data(), g_sd_draft_k, dk.size() * 4);
+    SD_FROM_SYMBOL(di.data(), g_sd_draft_id, di.size() * 4);
+    SD_FROM_SYMBOL(dl.data(), g_sd_draft_logit, dl.size() * 4);
+    std::vector<int32_t> qh((size_t) nd * strata::core::kSpecQStride);
+    if (nd > 0 && qbuf != nullptr) cudaMemcpy(qh.data(), qbuf, qh.size() * 4, cudaMemcpyDefault);
+    const int32_t hdr[4] = {0x31445053, nr, nd, k};
+    const uint64_t sc[2] = {p.seed, (uint64_t) p.counter};
+    const float pf[4] = {p.temperature, p.top_p, p.min_p, strata::core::spec_draft_temp_scale()};
+    std::fwrite(hdr, 4, 4, f); std::fwrite(sc, 8, 2, f); std::fwrite(pf, 4, 4, f);
+    if (!dt.empty()) std::fwrite(dt.data(), 4, dt.size(), f);
+    std::fwrite(o.data(), 4, o.size(), f);
+    for (int t = 0; t < nr; ++t) {
+        const int kk = rk[t] < 0 ? 0 : (rk[t] > kSelMax ? kSelMax : rk[t]);
+        std::fwrite(&kk, 4, 1, f); std::fwrite(&ri[(size_t) t * kSelMax], 4, kk, f); std::fwrite(&rl[(size_t) t * kSelMax], 4, kk, f);
+    }
+    for (int j = 0; j < nd; ++j) {
+        const int kk = dk[j] < 0 ? 0 : (dk[j] > kSelMax ? kSelMax : dk[j]);
+        std::fwrite(&kk, 4, 1, f); std::fwrite(&di[(size_t) j * kSelMax], 4, kk, f); std::fwrite(&dl[(size_t) j * kSelMax], 4, kk, f);
+    }
+    if (nd > 0) std::fwrite(qh.data(), 4, qh.size(), f);
+    std::fflush(f);
+}
+
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream) {
@@ -1366,6 +1493,10 @@ bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const in
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    spec_dump_window(p, k, n_tokens, dtok, qbuf, n_q, out, stream);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     return true;
 }
 
@@ -1382,7 +1513,11 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("spec_penalize");
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch, params);   // rounds = top_k (q4-mtp)
+#else
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     coupled_check("spec_draft split part");
     spec_draft_merge_kernel<<<1, 32, 0, s>>>((const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
                                              ring, cap, j, out_id, out_prob,

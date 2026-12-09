@@ -21,6 +21,7 @@ pub mod plan;
 pub mod power;
 pub mod prepare;
 pub mod probe;
+pub mod refs;
 pub mod report;
 pub mod service;
 pub mod state;

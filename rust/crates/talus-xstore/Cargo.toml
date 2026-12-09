@@ -1,0 +1,11 @@
+[package]
+name = "talus-xstore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Tiered expert store (host side): slot pool, expert->slot remap, ARC, miss ring, O_DIRECT reader, warm start"
+
+[dependencies]
+libc = "0.2"
+serde_json = "1"

@@ -60,7 +60,61 @@ pub struct Qwen4ExpModelConfig {
 }
 
 impl Default for Qwen4ExpModelConfig {
+    #[cfg(feature = "qwen4_35b")]
     fn default() -> Self {
+        // Qwen4-35B-A3B (the kernels' -DSTRATA_GEOMETRY=qwen4_35b shape, core/geometry.hpp); 40 trunk layers + blk.40 MTP
+        Self {
+            n_embd: 2048,
+            n_layers: 40,
+            ssm_v_heads: 32,
+            ssm_conv_channels: 8192,
+            ssm_value_dim: 4096,
+            n_head: 16,
+            hc_lr: 256,
+            n_expert: 256,
+            n_expert_used: 8,
+            n_ff: 512,
+            n_ff_shexp: 512,
+            ..Self::flash_next()
+        }
+    }
+    #[cfg(not(feature = "qwen4_35b"))]
+    fn default() -> Self {
+        Self {
+            n_embd: 2560,
+            n_layers: 48,
+            qsa_interval: 4,
+            n_vocab: 248320,
+            rms_eps: 1e-6,
+            ssm_state_size: 128,
+            ssm_k_heads: 16,
+            ssm_v_heads: 48,
+            ssm_d_conv: 4,
+            ssm_conv_channels: 10240,
+            ssm_value_dim: 6144,
+            n_head: 24,
+            n_head_kv: 2,
+            head_dim: 256,
+            n_rot: 64,
+            idx_q_heads: 4,
+            idx_key_dim: 128,
+            idx_block: 4,
+            idx_top_k: 2048,
+            hc: 4,
+            hc_lr: 320,
+            n_expert: 512,
+            n_expert_used: 10,
+            n_ff: 640,
+            n_ff_shexp: 640,
+            max_context: 131072,
+        }
+    }
+}
+
+#[cfg(feature = "qwen4_35b")]
+impl Qwen4ExpModelConfig {
+    /// Qwen3.8-Flash-Next's shape (the default build).
+    pub const fn flash_next() -> Self {
         Self {
             n_embd: 2560,
             n_layers: 48,

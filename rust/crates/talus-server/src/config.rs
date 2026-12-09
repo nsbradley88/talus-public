@@ -21,11 +21,27 @@ pub const DROPPED_FEATURES: &[(&str, &str)] = &[
 
 /// Explicitly deferred features (WP-1.4):
 /// - MCP hub (`serve/mcphub.py`)
-/// - Vision / multimodal (`serve/vision.py`)
-pub const DEFERRED_FEATURES: &[(&str, &str)] = &[
-    ("mcp_hub", "Model Context Protocol (MCP) tool server hub"),
-    ("vision", "Multimodal image input and vision projector"),
-];
+pub const DEFERRED_FEATURES: &[(&str, &str)] =
+    &[("mcp_hub", "Model Context Protocol (MCP) tool server hub")];
+
+/// Maximum concurrent batch slots supported by the engine's verify window.
+#[cfg(feature = "mixed_batch")]
+pub const MAX_N_PARALLEL: usize = 8;
+
+/// Clamp `n_parallel` to `[1, MAX_N_PARALLEL]`, warning if above the cap.
+#[cfg(feature = "mixed_batch")]
+pub fn clamp_n_parallel(np: usize) -> usize {
+    if np < 1 {
+        1
+    } else if np > MAX_N_PARALLEL {
+        eprintln!(
+            "[talus-server] warning: n_parallel={np} exceeds maximum {MAX_N_PARALLEL}; clamping to {MAX_N_PARALLEL}"
+        );
+        MAX_N_PARALLEL
+    } else {
+        np
+    }
+}
 
 /// Default cap on simultaneous HTTP connections. The engine runs one sequence at a time; this bounds the threads and
 /// buffers that waiting clients (agents with parallel tool calls, the TUI, health checks) can hold.
@@ -48,6 +64,10 @@ pub struct ServerConfig {
     pub warmup_tokens: Option<usize>,
     pub tokenizer_path: Option<PathBuf>,
     pub chat_template_path: Option<PathBuf>,
+    /// Pass normalized tools to Jinja in OpenAI function envelopes.
+    pub openai_tool_template: bool,
+    /// Opt in to returning a complete symbolic tool plan in one Chat Completions response.
+    pub openai_tool_plan: bool,
     pub stop_tokens: Vec<String>,
     pub max_context: usize,
     pub n_predict: i64,
@@ -68,7 +88,20 @@ pub struct ServerConfig {
     pub sampling: SamplingParams,
     pub draft_max: usize,
     pub draft_p_min: f64,
+    /// Requested slot count from llama.cpp-compatible configuration. The engine determines capacity.
     pub n_parallel: usize,
+    /// T21-U50 experimental multi-slot serving, default off: only then does `n_parallel > 1` start the engine with
+    /// `--batch N`. Set by `"experimental_batch": true` in the run config or by any batch flag on the command line
+    /// (`--parallel` / `-np` / `--batch` / `--slots` / `--batch-mtp` / `--batch-prefill-slice`). A run config's
+    /// `n_parallel` alone (common in llama.cpp-style configs) keeps the single-slot engine, as before T21-U50.
+    #[cfg(feature = "mixed_batch")]
+    pub experimental_batch: bool,
+    /// Enable speculative MTP drafting in multi-slot batch mode (`--batch-mtp`).
+    #[cfg(feature = "mixed_batch")]
+    pub batch_mtp: bool,
+    /// Prefill interleave slice size (tokens) for multi-slot batch mode (`STRATA_BATCH_PREFILL_SLICE`).
+    #[cfg(feature = "mixed_batch")]
+    pub batch_prefill_slice: Option<usize>,
     pub kv_unified: bool,
     pub cache_type_k: String,
     pub cache_type_v: String,
@@ -91,6 +124,8 @@ pub struct ServerConfig {
     /// talus-tui control directory (`--control-dir`): per-model run configs `<model-id>.json` and the generated
     /// `active.json`. `None` turns the control endpoint (`POST /v1/talus/apply`) off.
     pub control_dir: Option<PathBuf>,
+    /// Opt-in native HIP multimodal image input (`"vision"` run-config block).
+    pub vision: Option<crate::vision::VisionConfig>,
     pub raw_config: JsonValue,
 }
 
@@ -114,6 +149,8 @@ impl Default for ServerConfig {
             warmup_tokens: None,
             tokenizer_path: None,
             chat_template_path: None,
+            openai_tool_template: false,
+            openai_tool_plan: false,
             stop_tokens: Vec::new(),
             max_context: 32768,
             n_predict: 32768,
@@ -128,6 +165,12 @@ impl Default for ServerConfig {
             draft_max: 0,
             draft_p_min: 0.75,
             n_parallel: 1,
+            #[cfg(feature = "mixed_batch")]
+            experimental_batch: false,
+            #[cfg(feature = "mixed_batch")]
+            batch_mtp: false,
+            #[cfg(feature = "mixed_batch")]
+            batch_prefill_slice: None,
             kv_unified: true,
             cache_type_k: "q8_0".to_string(),
             cache_type_v: "q8_0".to_string(),
@@ -145,6 +188,7 @@ impl Default for ServerConfig {
             engine_env: Vec::new(),
             lib_dirs: Vec::new(),
             control_dir: None,
+            vision: None,
             raw_config: JsonValue::empty_obj(),
         }
     }
@@ -179,6 +223,21 @@ impl ServerConfig {
             .map_err(|e| format!("invalid JSON in {}: {e}", path.display()))?;
         let mut cfg = Self::from_json(&val)?;
         cfg.config_path = Some(path.to_path_buf());
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Some(ref mut vis) = cfg.vision {
+                if vis.mmproj.is_relative() {
+                    let resolved = dir.join(&vis.mmproj);
+                    if resolved.exists() {
+                        vis.mmproj = resolved.clone();
+                        for idx in 0..cfg.engine_args.len().saturating_sub(1) {
+                            if cfg.engine_args[idx] == "--mmproj" {
+                                cfg.engine_args[idx + 1] = resolved.display().to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(cfg)
     }
 
@@ -301,6 +360,8 @@ impl ServerConfig {
         for (key, slot) in [
             ("reasoning_recovery", &mut cfg.reasoning_recovery),
             ("tool_call_recovery", &mut cfg.tool_call_recovery),
+            ("openai_tool_template", &mut cfg.openai_tool_template),
+            ("openai_tool_plan", &mut cfg.openai_tool_plan),
             (
                 "tool_call_recovery_tight",
                 &mut cfg.tool_call_recovery_tight,
@@ -340,9 +401,28 @@ impl ServerConfig {
         if let Some(dp) = val.get_f64("draft_p_min") {
             cfg.draft_p_min = dp;
         }
+        #[cfg(not(feature = "mixed_batch"))]
         if let Some(np) = val.get_usize("n_parallel") {
             if np >= 1 {
                 cfg.n_parallel = np;
+            }
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(np) = val.get_usize("n_parallel") {
+            cfg.n_parallel = clamp_n_parallel(np);
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(eb) = val.get_bool("experimental_batch") {
+            cfg.experimental_batch = eb;
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(bm) = val.get_bool("batch_mtp") {
+            cfg.batch_mtp = bm;
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(bps) = val.get_usize("batch_prefill_slice") {
+            if bps > 0 {
+                cfg.batch_prefill_slice = Some(bps);
             }
         }
         if let Some(ku) = val.get_bool("kv_unified") {
@@ -418,11 +498,24 @@ impl ServerConfig {
                         }
                         i += 2;
                     }
+                    #[cfg(not(feature = "mixed_batch"))]
                     "--parallel" | "-np" if i + 1 < args.len() => {
                         if let Ok(v) = args[i + 1].parse() {
                             cfg.n_parallel = v;
                         }
                         i += 2;
+                    }
+                    #[cfg(feature = "mixed_batch")]
+                    "--parallel" | "-np" | "--batch" | "--slots" if i + 1 < args.len() => {
+                        if let Ok(v) = args[i + 1].parse() {
+                            cfg.n_parallel = clamp_n_parallel(v);
+                        }
+                        i += 2;
+                    }
+                    #[cfg(feature = "mixed_batch")]
+                    "--batch-mtp" => {
+                        cfg.batch_mtp = true;
+                        i += 1;
                     }
                     "--cache-type-k" | "-ctk" if i + 1 < args.len() => {
                         cfg.cache_type_k = args[i + 1].to_string();
@@ -618,6 +711,8 @@ impl ServerConfig {
             }
         }
 
+        cfg.vision = parse_vision_config(val, &mut cfg.engine_args)?;
+
         Ok(cfg)
     }
 
@@ -645,6 +740,12 @@ impl ServerConfig {
         let mut mock_scripts_override: Vec<String> = Vec::new();
         let mut extra_engine_args: Vec<String> = Vec::new();
         let mut control_dir_override: Option<PathBuf> = None;
+        #[cfg(feature = "mixed_batch")]
+        let mut n_parallel_override: Option<usize> = None;
+        #[cfg(feature = "mixed_batch")]
+        let mut batch_mtp_override: Option<bool> = None;
+        #[cfg(feature = "mixed_batch")]
+        let mut batch_prefill_slice_override: Option<usize> = None;
 
         let mut i = 0;
         while i < argv.len() {
@@ -725,6 +826,32 @@ impl ServerConfig {
                         .parse()
                         .map_err(|_| format!("invalid --idle-unload value: {val}"))?;
                     idle_unload_override = Some(secs);
+                }
+                #[cfg(feature = "mixed_batch")]
+                "--parallel" | "-np" | "--batch" | "--slots" => {
+                    i += 1;
+                    let val = argv.get(i).ok_or("--parallel requires a value")?;
+                    let np: usize = val
+                        .parse()
+                        .map_err(|_| format!("invalid --parallel value: {val}"))?;
+                    n_parallel_override = Some(clamp_n_parallel(np));
+                }
+                #[cfg(feature = "mixed_batch")]
+                "--batch-mtp" => {
+                    batch_mtp_override = Some(true);
+                }
+                #[cfg(feature = "mixed_batch")]
+                "--batch-prefill-slice" => {
+                    i += 1;
+                    let val = argv
+                        .get(i)
+                        .ok_or("--batch-prefill-slice requires a value")?;
+                    let s: usize = val
+                        .parse()
+                        .map_err(|_| format!("invalid --batch-prefill-slice value: {val}"))?;
+                    if s > 0 {
+                        batch_prefill_slice_override = Some(s);
+                    }
                 }
                 "--slot-save-path" | "--session-dir" => {
                     i += 1;
@@ -904,6 +1031,25 @@ impl ServerConfig {
         if control_dir_override.is_some() {
             cfg.control_dir = control_dir_override;
         }
+        #[cfg(feature = "mixed_batch")]
+        if n_parallel_override.is_some()
+            || batch_mtp_override.is_some()
+            || batch_prefill_slice_override.is_some()
+        {
+            cfg.experimental_batch = true;
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(np) = n_parallel_override {
+            cfg.n_parallel = np;
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(bm) = batch_mtp_override {
+            cfg.batch_mtp = bm;
+        }
+        #[cfg(feature = "mixed_batch")]
+        if let Some(bps) = batch_prefill_slice_override {
+            cfg.batch_prefill_slice = Some(bps);
+        }
         Ok(cfg)
     }
 
@@ -926,4 +1072,120 @@ impl ServerConfig {
         }
         names
     }
+}
+
+/// The start-up error for a `vision` block on an engine that has no image input: one started with `--cpp-engine` that is
+/// not the Qwen4-35B-A3B engine build.
+pub const VISION_UNSUPPORTED: &str = "vision: images are not supported on this engine (--cpp-engine takes images only in \
+the Qwen4-35B-A3B engine build, bin/qwen4/talus-cli); remove the \"vision\" block from the run config, or set \
+\"enabled\": false";
+
+/// Whether the run config's engine is the Qwen4-35B-A3B geometry build (`<...>/qwen4/talus-cli`, as the tarball ships
+/// it and `talus setup` writes it): its C++ engine takes images  ).
+fn exe_is_qwen4_build(val: &JsonValue) -> bool {
+    val.get_str("exe")
+        .map(std::path::Path::new)
+        .and_then(|p| p.parent())
+        .and_then(|d| d.file_name())
+        .is_some_and(|n| n == "qwen4")
+}
+
+fn parse_vision_config(
+    val: &JsonValue,
+    engine_args: &mut Vec<String>,
+) -> Result<Option<crate::vision::VisionConfig>, String> {
+    let Some(v) = val.get("vision") else {
+        return Ok(None);
+    };
+    if matches!(v, JsonValue::Null | JsonValue::Bool(false)) {
+        return Ok(None);
+    }
+    let Some(_) = v.as_object() else {
+        return Err("vision: expected an object with at least \"mmproj\"".to_string());
+    };
+    if v.get_bool("enabled") == Some(false) {
+        return Ok(None);
+    }
+    // An engine started with --cpp-engine takes images only in the Qwen4-35B-A3B build (bin/qwen4/talus-cli); any other
+    // rejects --mmproj and exits before READY ("requires the Rust Flash-Next engine"). Refuse that run config here, in
+    // words a user can act on.
+    if engine_args.iter().any(|a| a == "--cpp-engine") && !exe_is_qwen4_build(val) {
+        return Err(VISION_UNSUPPORTED.to_string());
+    }
+    let mmproj = v
+        .get_str("mmproj")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "vision: missing \"mmproj\" path".to_string())?;
+    let mut c = crate::vision::VisionConfig::new(PathBuf::from(mmproj));
+
+    let pos_usize = |key: &str, default: usize| -> Result<usize, String> {
+        let Some(raw) = v.get(key) else {
+            return Ok(default);
+        };
+        let Some(n) = raw.as_i64() else {
+            return Err(format!("vision: {key} must be a positive integer"));
+        };
+        if n <= 0 {
+            return Err(format!("vision: {key} must be > 0 (got {n})"));
+        }
+        Ok(n as usize)
+    };
+
+    c.max_image_tokens = pos_usize("max_image_tokens", c.max_image_tokens)?;
+    c.max_total_image_tokens = pos_usize(
+        "max_total_image_tokens",
+        c.max_total_image_tokens.max(c.max_image_tokens),
+    )?;
+    if c.max_total_image_tokens < c.max_image_tokens {
+        return Err("vision: max_total_image_tokens is below max_image_tokens".to_string());
+    }
+    if c.max_total_image_tokens > crate::vision::MAX_FRAME_BYTES / (32 * 32 * 3) {
+        return Err(format!(
+            "vision: max_total_image_tokens ({}) exceeds engine frame cap ({})",
+            c.max_total_image_tokens,
+            crate::vision::MAX_FRAME_BYTES / (32 * 32 * 3)
+        ));
+    }
+    c.max_images = pos_usize("max_images", c.max_images)?;
+    c.max_image_bytes = pos_usize("max_image_bytes", c.max_image_bytes)?;
+    if let Some(raw) = v.get("max_pixels") {
+        let Some(n) = raw.as_i64().filter(|&n| n > 0) else {
+            return Err("vision: max_pixels must be a positive integer".to_string());
+        };
+        c.max_pixels = n as u64;
+    }
+    if let Some(raw) = v.get("cache_mib") {
+        let Some(n) = raw.as_i64().filter(|&n| n >= 0) else {
+            return Err("vision: cache_mib must be a non-negative integer".to_string());
+        };
+        c.cache_bytes = (n as u64) * 1024 * 1024;
+    }
+    if let Some(mode) = v.get_str("preprocess") {
+        c.preprocess = match mode {
+            "letterbox" => talus_vision::Mode::Letterbox,
+            "direct" => talus_vision::Mode::Direct,
+            other => {
+                return Err(format!(
+                    "vision: preprocess must be \"letterbox\" or \"direct\" (got {other:?})"
+                ));
+            }
+        };
+    }
+
+    if !engine_args.iter().any(|a| a == "--vision") {
+        engine_args.push("--vision".to_string());
+    }
+    if !engine_args.iter().any(|a| a == "--mmproj") {
+        engine_args.push("--mmproj".to_string());
+        engine_args.push(c.mmproj.display().to_string());
+    }
+    if !engine_args.iter().any(|a| a == "--vision-max-tokens") {
+        engine_args.push("--vision-max-tokens".to_string());
+        engine_args.push(c.max_image_tokens.to_string());
+    }
+    if !engine_args.iter().any(|a| a == "--vision-max-rows") {
+        engine_args.push("--vision-max-rows".to_string());
+        engine_args.push(c.max_total_image_tokens.to_string());
+    }
+    Ok(Some(c))
 }

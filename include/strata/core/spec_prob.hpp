@@ -50,6 +50,53 @@ inline bool spec_gate_pick() {
     return on;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+}  // namespace strata::core
+#include <cstdio>
+namespace strata::core {
+/// STRATA_SPEC_CUM=R,S (opt-in, drafter track; default off): the cumulative draft-depth rule for SAMPLED requests.
+/// The draft kernel reports c_j, the drafter's top probability under the request's own chain at the request's
+/// temperature (NOT scaled by STRATA_SPEC_PROB_DT: the draws stay at DT, only the gate value changes), and the host's
+/// draft loop keeps the running product C_j = c_1 * ... * c_j:
+///   draft step j + 1 runs only while C_j >= S;
+///   verify row j is kept while C_1..C_j >= R (the window gate sees 1 for a kept row and kSpecCumDrop for a dropped
+///   one, so any --spec-min-p in (kSpecCumDrop, 1] gives exactly this rule - --spec-min-p must be > 0 to gate).
+/// C_j is a function of the drafter's logits at steps <= j only (its inputs are its own earlier draws), never of
+/// draft j's own draw, the target's rows or the target's uniforms; the verifier's q list and its accept / residual
+/// draws are unchanged, so every emitted token is still distributed as p.  Greedy requests never use the spec draft
+/// kernel and are untouched.  Single-stage serving only (the pipelined chain path reads raw kernel values).
+struct SpecCum {
+    bool on = false;
+    float row = 0.0f;    ///< R
+    float step = 0.0f;   ///< S
+};
+inline constexpr float kSpecCumDrop = 1e-6f;
+inline const SpecCum& spec_cum() {
+    static const SpecCum c = [] {
+        SpecCum r;
+        const char* e = std::getenv("STRATA_SPEC_CUM");
+        float a = 0.0f, b = 0.0f;
+        int used = 0;   // the whole value must be "R,S" (trailing text = malformed, as the Rust twin parses it)
+        if (e != nullptr && std::sscanf(e, " %f , %f %n", &a, &b, &used) == 2 && e[used] == '\0' && a > 0.0f && a <= 1.0f &&
+            b > 0.0f && b <= 1.0f) {
+            r.on = true;
+            r.row = a;
+            r.step = b;
+            std::fprintf(stderr, "talus mtp: cumulative draft-depth rule on (STRATA_SPEC_CUM=%.4g,%.4g): sampled requests "
+                                 "keep verify row j while the drafter's T=1 top-probability product C_j >= %.4g and draft "
+                                 "step j+1 while C_j >= %.4g (needs --spec-min-p > 0)\n", a, b, a, b);
+        } else if (e != nullptr && e[0] != '\0') {
+            std::fprintf(stderr, "talus mtp: WARNING: STRATA_SPEC_CUM='%s' is not R,S with 0 < R,S <= 1 - the cumulative "
+                                 "draft-depth rule is OFF\n", e);
+        }
+        return r;
+    }();
+    return c;
+}
+/// the spec draft kernel's gate value: 0 q's top (post-DT), 1 the drawn token's own, 2 the T=1 chain's top (STRATA_SPEC_CUM)
+inline int spec_gate_mode() { return spec_cum().on ? 2 : (spec_gate_pick() ? 1 : 0); }
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 /// STRATA_SPEC_PROB_DT=x: the drafter's chain runs at x * the request's temperature (default 1).  Any q is valid for
 /// rejection sampling; the acceptance sum min(p, q) is what it changes.
 inline float spec_draft_temp_scale() {

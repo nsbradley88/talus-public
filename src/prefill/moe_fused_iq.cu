@@ -22,6 +22,10 @@
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_w16.hpp"
 #include "strata/kernels/gfx_arch.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/core/geometry.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -37,6 +41,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include <atomic>   // q4-prefill L1e
+#include <utility>
+#include <vector>
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 namespace strata::prefill::fused {
 namespace {
@@ -59,7 +68,15 @@ constexpr int WLD = 80;                 // bytes per decoded weight row of a sta
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+constexpr int GU_ROWS_K = (int) strata::core::kCompiledGeometry.n_embd, D_ROWS_K = (int) strata::core::kCompiledGeometry.n_ff;   // K of gate/up (n_embd) and of down (n_ff)
+// q4-prefill: the output rows of gate/up (2 n_ff) and down (n_embd), and H's 64-value blocks per row (n_ff / 64), from the
+// compiled geometry (were Flash-Next's 1280 / 2560 / 10)
+constexpr int GU_OUT = 2 * D_ROWS_K, D_OUT = GU_ROWS_K, H_BLKS = D_ROWS_K / 64;
+static_assert(GU_OUT % 128 == 0 && D_OUT % 128 == 0 && D_ROWS_K % 64 == 0, "the fused kernels' 128-row work items");
+#else
 constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
@@ -70,24 +87,50 @@ constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_
               //   sum w x = d_x (d_w sum q a + m_w sum a):
               // the activation blocks carry sum a per 32 values in their eight spare bytes (quant_act_nat_kernel and
               // the H epilogue write it for every path; no other format reads it)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+              T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0,
+              // q4-prefill (opt-in with the K-quants): Qwen4-35B UD-Q4_K_M's down Q6_K (layers 32-39; int8 q - 32,
+              // a signed 8-bit scale per 16 values, no minimum)
+              T_Q6_K = GGML_TYPE_Q6_K;
+#else
               T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
               sizeof(block_iq4_nl) == 18 && sizeof(block_q2_0) == 18 && sizeof(block_q4_K) == 144 &&
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+              sizeof(block_q5_K) == 176 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34 && sizeof(block_q6_K) == 210,
+#else
               sizeof(block_q5_K) == 176 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34,
+#endif  // STRATA_GEOMETRY_QWEN4_35B
               "the block layouts this file decodes");
 
 // block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+         : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34
+         : t == T_Q6_K ? 210 : 18;
+#else
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34 : 18;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 }
 // the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    return t == T_Q4_K ? 10 : t == T_Q5_K || t == T_Q6_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+#else
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+__host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S || t == T_Q6_K; }
+// q4-prefill: the down formats with 256-value super-blocks (a 64-value stage s is sub-blocks 2 (s & 3), + 1 of block s / 4)
+__host__ __device__ constexpr bool down256(int t) { return t == T_Q5_K || t == T_Q6_K; }
+#else
 __host__ __device__ constexpr bool per16(int t) { return t == T_IQ2_XS || t == T_IQ2_S; }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 __host__ __device__ constexpr int grid_bytes(int t) {
     return t == T_IQ2_XXS ? 256 * 8 : t == T_IQ2_XS ? 512 * 8 : t == T_IQ2_S ? 1024 * 8 : t == T_IQ3_XXS ? 256 * 4
          : t == T_IQ3_S ? 512 * 4 : 0;
@@ -278,6 +321,21 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
 #pragma unroll
             for (int k = 0; k < 8; ++k) w[10 + k] = ld32a(bp + 16 + 4 * k);   // qh
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    } else if constexpr (T == T_Q6_K) {
+        // ql[128], qh[64], scales[16] (int8), d.  Sub-block ib (32 values): half h = ib / 4, quarter j = ib % 4 -
+        // ql bytes 64 h + 32 (j & 1) .. (nibble j / 2), qh bytes 128 + 32 h .. (bits 2 j), scales 8 h + 2 j, + 1.
+        // w[8] = d | sc0 << 16 | sc1 << 24, w[9] = ib << 24, w[10..17] = qh
+        const int h = ib >> 2, j = ib & 3;
+        const uint8_t* ql = bp + 64 * h + 32 * (j & 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[k] = ld32a(ql + 4 * k);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) w[10 + k] = ld32a(bp + 128 + 32 * h + 4 * k);
+        w[8] = ld16(bp + 208) | ((uint32_t) bp[192 + 8 * h + 2 * j] << 16) | ((uint32_t) bp[193 + 8 * h + 2 * j] << 24);
+        w[9] = (uint32_t) ib << 24;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     } else if constexpr (T == T_Q5_1) {   // d, m, qh, qs[16]
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 8 + 4 * k);
@@ -311,6 +369,19 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         }
         s0 = half_at(w[8]) * (float) sc;
         s1 = -(half_at(w[8] >> 16) * (float) mn);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    } else if constexpr (T == T_Q6_K) {
+        const int ib = (int) (w[9] >> 24), j = ib & 3, sh = 4 * (j >> 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t u = ((w[k] >> sh) & 0x0F0F0F0Fu) | (((w[10 + k] >> (2 * j)) & 0x03030303u) << 4);   // 0..63
+            q[k] = ((u | 0x80808080u) - 0x20202020u) ^ 0x80808080u;   // byte-wise u - 32 (no borrow across bytes)
+        }
+        const float d = half_at(w[8]);
+        s0 = d * (float) (int8_t) (uint8_t) (w[8] >> 16);
+        s1 = d * (float) (int8_t) (uint8_t) (w[8] >> 24);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     } else if constexpr (T == T_Q5_1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -660,7 +731,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 // gfx12 (RDNA4: gfx1200 / gfx1201, wave32) has the same instruction with another layout (checked on gfx1201, R9700):
 // A lane l holds A[l % 16][8 (l / 16) + j], B lane l B[8 (l / 16) + j][l % 16] (j = 0..7: 8 int8, two VGPRs, no
 // replication), C/D lane l holds D[8 (l / 16) + i][l % 16].  A WMMA still contracts 16 k; lane half hi supplies k
-// 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the K16 scales stay per WMMA).  NW_DROW is the
+// 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the scales stay per WMMA).  NW_DROW is the
 // D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
 // (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -717,13 +788,27 @@ __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
 
 // W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap).
 // Disable both with -DSTRATA_W_NO_OCC (the launch sites then use <WT, GU, false, 0> and grid factor wgp_blocks).
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-prefill L1e MEASUREMENT ablations (prefill_kq_parity_test --split only; wrong results by design, unreachable from the
+// environment, kq_version() takes 0 / 1): V = 8 the matrix instructions replaced by their accumulator input, V = 9 no
+// weight load / decode / LDS write after the first stage (both keep V = 1's activation fetch)
+// q4-prefill L1e: V = 1 keeps no register copy of the next stage's activations (fetched after the stage's barrier
+// instead of one stage ahead): -32..-40 VGPRs on the K-quant kernels, so 3 blocks share a WGP instead of 2. The same
+// values meet the same FMAs in the same order: bit for bit the V = 0 results (STRATA_PF_KQ_V, prefill_kq_parity_test).
+template <int WT, bool GU, bool ALIAS = false, int LB = 0, int V = 0>
+#else
 template <int WT, bool GU, bool ALIAS = false, int LB = 0>
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(LB > 0 ? LB : 1)))
 native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_NAT_WMMA
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;  // 64-value stages along K
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    constexpr int NFB = (GU ? GU_OUT : D_OUT) / NW_ROWS;   // work items per tile
+#else
     constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;     // work items per tile
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
@@ -762,11 +847,23 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         const int rbase = fb * NW_ROWS;
         const uint8_t* wrow = GU ? blob + ((ur & 1) ? geo.up_off : 0) + (size_t) (fb * (NW_ROWS / 2) + (ur >> 1)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // (down: a 256-value super-block format - Q5_K / Q6_K - steps through its blocks as gate/up does)
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         auto unit = [&](int s) -> const uint8_t* {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (GU || down256(WT)) return wrow + (s >> 2) * BS;
+#else
             if (GU) return wrow + (s >> 2) * BS;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             return (WT == T_IQ4_NL || WT == T_Q5_1 || WT == T_Q8_0) ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        auto sub = [&](int s) { return GU || down256(WT) ? 2 * (s & 3) + uj : uj; };
+#else
         auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         auto put = [&](const uint32_t (&raw)[raw_words(WT)], int buf) {
             uint32_t q[8];
             float s0, s1;
@@ -814,12 +911,20 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 else sm[nt] = make_float2(0.0f, 0.0f);
             }
         };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        constexpr bool B2 = V == 0;   // the next stage's activations held in registers (V = 0), or fetched at its start
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (on) fetch_b(0, bq, bx, bsum);
         for (int s = 0; s < NS; ++s) {
             __syncthreads();                                      // stage s's weights are in buffer s & 1
             nw_frag nbq[2][4];
             float2 nbx[2], nbsum[2];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if constexpr (!B2) { if (on && s > 0) fetch_b(s, bq, bx, bsum); }
+            if (B2 && on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
+#else
             if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (on) {
                 const int bf = s & 1;
 #pragma unroll
@@ -847,14 +952,22 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                             const nw_ab B0 = nw_v(bq[nt][2 * h]), B1 = nw_v(bq[nt][2 * h + 1]);
                             const nw_i8 m = nw_i8{MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC, MAGIC};
                             if constexpr (K16) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                                const nw_i8 d0 = V == 8 ? m : nw_wmma(A0, B0, m), d1 = V == 8 ? m : nw_wmma(A1, B1, m);   // V = 8: measurement ablation
+#else
                                 const nw_i8 d0 = nw_wmma(A0, B0, m), d1 = nw_wmma(A1, B1, m);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
                                     const float v = fmaf(w1[i], dotf(d1[i]), w0[i] * dotf(d0[i]));
                                     acc[mt][nt][i] = fmaf(dx, v, acc[mt][nt][i]);
                                 }
                             } else {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                                const nw_i8 d = V == 8 ? m : nw_wmma(A1, B1, nw_wmma(A0, B0, m));   // V = 8: measurement ablation
+#else
                                 const nw_i8 d = nw_wmma(A1, B1, nw_wmma(A0, B0, m));
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
                                 for (int i = 0; i < 8; ++i) {
                                     acc[mt][nt][i] = fmaf(w0[i] * dx, dotf(d[i]), acc[mt][nt][i]);
@@ -866,10 +979,22 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 }
             }
             if (s + 1 < NS) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if constexpr (V != 9) put(raw, (s + 1) & 1);                 // V = 9: measurement ablation
+#else
                 put(raw, (s + 1) & 1);                            // the other buffer: its readers passed this barrier
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (s + 2 < NS && V != 9) load_unit<WT>(unit(s + 2), sub(s + 2), raw);   // V = 9: measurement ablation
+#else
                 if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (B2 && on) {
+#else
                 if (on) {
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
                         bx[nt] = nbx[nt];
@@ -913,7 +1038,11 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #pragma unroll 8
                     for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
                     const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    uint8_t* o = out + (size_t) (row0 + r) * (H_BLKS * AB) + (size_t) fb * AB;
+#else
                     uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (size_t) fb * AB;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     uint32_t wd[8] = {};
                     int csum = 0;
 #pragma unroll
@@ -939,11 +1068,19 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                         if (r < nrows) {
 #if STRATA_NAT_W12
                             // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                            float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * D_OUT + rbase + 32 * wm + 16 * mt + 8 * hi);
+#else
                             float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + 8 * hi);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                             d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
                             d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
 #else
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                            float* d = dm + (size_t) (row0 + r) * D_OUT + rbase + 32 * wm + 16 * mt + hi;
+#else
                             float* d = dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + hi;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
                             for (int i = 0; i < 8; ++i) d[2 * i] = acc[mt][nt][i];
 #endif
@@ -1008,6 +1145,38 @@ static int wgp_blocks(int occ) {
 // STRATA_PF_OCC_W=N sets it for every occupancy variant (an experiment knob).
 // Talus: blocks of the occupancy variant (W, X1) resident on one gfx11 WGP at once, from the kernel's VGPRs
 // (1536 per SIMD lane, granule 8; 4 SIMDs per WGP, NW_THREADS / 32 waves a block) and LDS (128 KB per WGP)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-prefill L1e: blocks of a kernel resident on one gfx11 WGP, with the VGPR granule the compiler's occupancy uses on
+// gfx11 wave32 (24: a 253-VGPR kernel gets 5 waves per SIMD, not the 6 a granule of 8 gives; -Rpass-analysis), so the
+// persistent grid is no larger than what runs at once
+static int q4_blocks_fn(const void* fn) {
+    static std::mutex mu;
+    static std::vector<std::pair<const void*, int>> memo;
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto& m : memo)
+        if (m.first == fn) return m.second;
+    hipFuncAttributes fa{};
+    int b = 2;
+    if (hipFuncGetAttributes(&fa, fn) == hipSuccess) {
+        const int regs = std::max(24, (fa.numRegs + 23) / 24 * 24);
+        const int by_regs = std::min(16, 1536 / regs) * 4 / (NW_THREADS / 32);
+        const int by_lds = fa.sharedSizeBytes > 0 ? (int) ((128 * 1024) / fa.sharedSizeBytes) : 4;
+        b = std::max(1, std::min(by_regs, by_lds));
+    } else {
+        (void) hipGetLastError();
+    }
+    memo.emplace_back(fn, b);
+    return b;
+}
+// STRATA_PF_KQ_V: 0 (default) the shipped K-quant kernels, 1 the L1e variant; set_kq_version overrides (tests)
+static std::atomic<int> g_kq_version_set{-1};
+static int kq_version() {
+    const int o = g_kq_version_set.load(std::memory_order_relaxed);
+    if (o >= 0) return o;
+    static const int v = [] { const char* e = std::getenv("STRATA_PF_KQ_V"); return e != nullptr && std::atoi(e) == 1 ? 1 : 0; }();
+    return v;
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 static int nw11_blocks_fn(const void* fn) {
     hipFuncAttributes fa{};
     if (hipFuncGetAttributes(&fa, fn) != hipSuccess) {
@@ -1038,6 +1207,11 @@ static int nw11_resident_blocks(int type, bool gu) {
             case T_IQ3_XXS: b = nw11_blocks_of<T_IQ3_XXS, true>(); break;
             case T_IQ3_S: b = nw11_blocks_of<T_IQ3_S, true>(); break;
             case T_IQ4_XS: b = nw11_blocks_of<T_IQ4_XS, true>(); break;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            case T_Q4_K: b = nw11_blocks_of<T_Q4_K, true>(); break;   // q4-prefill (STRATA_PF_OCC_KQ=1)
+            case T_Q5_K: b = nw11_blocks_of<T_Q5_K, true>(); break;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             default: break;
         }
     } else {
@@ -1045,6 +1219,11 @@ static int nw11_resident_blocks(int type, bool gu) {
             case T_Q2_0: b = nw11_blocks_of<T_Q2_0, false>(); break;
             case T_Q8_0: b = nw11_blocks_of<T_Q8_0, false>(); break;
             case T_IQ4_NL: b = nw11_blocks_of<T_IQ4_NL, false>(); break;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            case T_Q5_K: b = nw11_blocks_of<T_Q5_K, false>(); break;   // q4-prefill (STRATA_PF_OCC_KQ=1)
+            case T_Q6_K: b = nw11_blocks_of<T_Q6_K, false>(); break;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             default: break;
         }
     }
@@ -1136,7 +1315,11 @@ bool gu_covered(int t) {
 bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+           || ((t == T_Q5_1 || t == T_Q8_0 || t == T_Q5_K || t == T_Q6_K) && kq_on())   // Q5_K / Q6_K: q4-prefill
+#else
            || ((t == T_Q5_1 || t == T_Q8_0) && kq_on())
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #endif
         ;
 }
@@ -1223,17 +1406,62 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS;
         const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
 #endif
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // q4-prefill (opt-in STRATA_PF_OCC_KQ=1): Qwen4's K-quant layers (gate/up Q4_K / Q5_K, down Q5_K / Q6_K) on the
+        // occupancy launch too.  Their exclusion above is for the VGPR cap of ROCm 7's clang (spills); with clang 22+
+        // NW_LB is 1 (no cap) and the variant differs only in the H tile's LDS placement and the grid: the same bits.
+        static const bool occ_kq = [] { const char* v = std::getenv("STRATA_PF_OCC_KQ"); return v != nullptr && v[0] == '1'; }();
+        const bool occ_gu_k = occ_kq && NW_LB <= 1 && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K);
+        const bool occ_d_k = occ_kq && NW_LB <= 1 && (g.d_type == T_Q5_K || g.d_type == T_Q6_K);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
             std::exit(1);
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (GU_OUT / NW_ROWS),
+                                                           (int64_t) d.sms * (occ_gu || occ_gu_k ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));
+        const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (D_OUT / NW_ROWS),
+                                                          (int64_t) d.sms * (occ_d || occ_d_k ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
+#else
         const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / NW_ROWS),
                                                            (int64_t) d.sms * (occ_gu ? occ_blocks(d.w12, g.gu_type, true) : wgp_blocks(d.occ)));
         const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / NW_ROWS),
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // q4-prefill L1e (opt-in STRATA_PF_KQ_V=1, exact): the K-quant kernels without the activations' register double
+        // buffer, on the plain launch, the grid sized by their own residency (q4_blocks_fn)
+        // q4-prefill L1a (opt-in STRATA_PF_W16_Q4=1): the halves the fp16-operand kernels take (gate/up now, down after
+        // the int8 gate/up below: one stream, so H is complete before either down kernel reads it)
+        const int q4w = q4_w16_phases(g.gu_type, g.d_type);
+        const bool q4_gu = (q4w & 1) != 0, q4_d = (q4w & 2) != 0;
+        if (q4_gu) experts_native_w16(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, 1, true);
+        const int kq_v = kq_version();   // 1; 8 / 9 = the measurement ablations (set_kq_version only)
+        const bool v1_gu = (kq_v == 1 || kq_v == 8 || kq_v == 9) && (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K);
+        // (L1a: with the fp16 kernels on, the down projections they do not take - Q6_K - run the V = 1 int8 kernel: the same
+        // bits as V = 0, 3 blocks per WGP instead of 2; lead 2026-12-06)
+        const bool v1_d = ((kq_v == 1 || kq_v == 8 || kq_v == 9) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K)) ||
+                          (kq_v == 0 && (q4_w16_phases(g.gu_type, g.d_type) & 1) && g.d_type == T_Q6_K);
+#define STRATA_Q4V_GU(T, VV) do { \
+            const void* fn = reinterpret_cast<const void*>(native_w11_kernel<T, true, false, 0, VV>); \
+            const unsigned gg = (unsigned) std::min<int64_t>(tiles * (GU_OUT / NW_ROWS), (int64_t) d.sms * q4_blocks_fn(fn)); \
+            native_w11_kernel<T, true, false, 0, VV><<<gg, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+#define STRATA_Q4V_D(T, LBV, VV) do { \
+            const void* fn = reinterpret_cast<const void*>(native_w11_kernel<T, false, false, LBV, VV>); \
+            const unsigned gd = (unsigned) std::min<int64_t>(tiles * (D_OUT / NW_ROWS), (int64_t) d.sms * q4_blocks_fn(fn)); \
+            native_w11_kernel<T, false, false, LBV, VV><<<gd, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+        if (v1_gu && !q4_gu) {
+            if (g.gu_type == T_Q4_K) { if (kq_v == 8) STRATA_Q4V_GU(T_Q4_K, 8); else if (kq_v == 9) STRATA_Q4V_GU(T_Q4_K, 9); else STRATA_Q4V_GU(T_Q4_K, 1); }
+            else { if (kq_v == 8) STRATA_Q4V_GU(T_Q5_K, 8); else if (kq_v == 9) STRATA_Q4V_GU(T_Q5_K, 9); else STRATA_Q4V_GU(T_Q5_K, 1); }
+        }
+#define STRATA_NW_GU(T) do { if (v1_gu || q4_gu) break; if (occ_gu || occ_gu_k) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+#else
 #define STRATA_NW_GU(T) do { if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         switch (g.gu_type) {
             case T_IQ2_XXS: STRATA_NW_GU(T_IQ2_XXS); break;
             case T_IQ2_XS: STRATA_NW_GU(T_IQ2_XS); break;
@@ -1245,10 +1473,26 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             default: STRATA_NW_GU(T_IQ4_XS); break;
         }
 #undef STRATA_NW_GU
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (q4_d) experts_native_w16(b, g, n_expert, n, scratch, xa, src, ha, dm, stream, 2, true);
+        if (v1_d && !q4_d) {
+            if (g.d_type == T_Q5_K) { if (kq_v == 8) STRATA_Q4V_D(T_Q5_K, 0, 8); else if (kq_v == 9) STRATA_Q4V_D(T_Q5_K, 0, 9); else STRATA_Q4V_D(T_Q5_K, 0, 1); }
+            else { if (kq_v == 8) STRATA_Q4V_D(T_Q6_K, 6, 8); else if (kq_v == 9) STRATA_Q4V_D(T_Q6_K, 6, 9); else STRATA_Q4V_D(T_Q6_K, 6, 1); }
+        }
+#undef STRATA_Q4V_GU
+#undef STRATA_Q4V_D
+#define STRATA_NW_D(T) do { if (v1_d || q4_d) break; if (occ_d || occ_d_k) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+#else
 #define STRATA_NW_D(T) do { if (occ_d) native_w11_kernel<T, false, true, NW_LB><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); else native_w11_kernel<T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm); } while (0)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        else if (g.d_type == T_Q5_K) STRATA_NW_D(T_Q5_K);
+        else if (g.d_type == T_Q6_K) STRATA_NW_D(T_Q6_K);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
         ck(cudaGetLastError(), "experts_native");
@@ -1273,5 +1517,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     else launch<T_IQ4_NL, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);
     ck(cudaGetLastError(), "experts_native");
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#if defined(__HIPCC__)
+void set_kq_version(int v) { g_kq_version_set.store(v, std::memory_order_relaxed); }
+#else
+void set_kq_version(int) {}   // only the HIP build has the L1e kernels
+#endif
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 }  // namespace strata::prefill::fused

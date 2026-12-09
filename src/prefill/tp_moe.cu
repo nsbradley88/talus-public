@@ -1286,7 +1286,23 @@ static bool moe_q2k_on() {
     return false;
 #endif
 }
-static int moe_mode(int t) { return t == GGML_TYPE_Q2_K ? (moe_q2k_on() ? 3 : -1) : i8x_mode(t); }
+/// ds-iq1s (talus#103): IQ1_S on mode 2 - MMQ's own IQ1_S tile (grid values, half2 {d1q, d1q delta}) and its
+/// vec_dot_q8_1_q8_1_mma arithmetic on the DS4 q8_1 rows: the Q4_K / Q5_K epilogue, bitwise MMQ by construction.
+/// TP_MOE_IQ1S=0 keeps MMQ. (Not in i8x_mode: no dense IQ1_S expansion.)
+static bool moe_iq1s_on() {
+    static const bool on = [] { const char* v = std::getenv("TP_MOE_IQ1S"); return v == nullptr || v[0] != '0'; }();
+    return on;
+}
+// TP_MOE_IQ1S_GU=1: fused IQ1_S gate/up (opt-in: bitwise, but slower than gate + up launches on the laptop, measured
+// at T 2048 and T 512 with DeepSeek V4.1's 5120 -> 2304, 384 experts, top-6)
+static bool moe_iq1s_gu_on() {
+    static const bool on = [] { const char* v = std::getenv("TP_MOE_IQ1S_GU"); return v != nullptr && v[0] == '1'; }();
+    return on && moe_iq1s_on();
+}
+static int moe_mode(int t) {
+    if (t == GGML_TYPE_IQ1_S) return moe_iq1s_on() ? 2 : -1;
+    return t == GGML_TYPE_Q2_K ? (moe_q2k_on() ? 3 : -1) : i8x_mode(t);
+}
 
 bool moe_supported(int t, int n, int k) {
     if (moe_mode(t) < 0 || n % 128 != 0 || k <= 0) return false;
@@ -1336,6 +1352,7 @@ bool moe_gu_supported(int t, int n, int k) {
     switch (t) {
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ1_M: break;
+        case GGML_TYPE_IQ1_S: if (moe_iq1s_gu_on()) break; return false;   // ds-iq1s (mode 2, split loader)
         default: return false;
     }
     return n % 64 == 0 && k % MMQ_ITER_K == 0 && k > 0;
@@ -1406,6 +1423,7 @@ bool moe_gemm(const MoeProduct& p, void* stream) {
             case GGML_TYPE_IQ2_XS: ok = launch_gu<GGML_TYPE_IQ2_XS, 1>(p, s); break;
             case GGML_TYPE_IQ2_S: ok = launch_gu<GGML_TYPE_IQ2_S, 1>(p, s); break;
             case GGML_TYPE_IQ1_M: ok = launch_gu<GGML_TYPE_IQ1_M, 1>(p, s); break;
+            case GGML_TYPE_IQ1_S: ok = launch_gu<GGML_TYPE_IQ1_S, 2>(p, s); break;
             default: break;
         }
         return ok && cudaGetLastError() == cudaSuccess;
@@ -1422,6 +1440,7 @@ bool moe_gemm(const MoeProduct& p, void* stream) {
         case GGML_TYPE_IQ2_XS: launch<GGML_TYPE_IQ2_XS, 1>(p, s); break;
         case GGML_TYPE_IQ2_S: launch<GGML_TYPE_IQ2_S, 1>(p, s); break;
         case GGML_TYPE_IQ1_M: launch<GGML_TYPE_IQ1_M, 1>(p, s); break;
+        case GGML_TYPE_IQ1_S: launch<GGML_TYPE_IQ1_S, 2>(p, s); break;
 #if defined(STRATA_MMQ_KQUANTS)
         case GGML_TYPE_Q2_K:
             if (p.n_experts <= 1) return false;

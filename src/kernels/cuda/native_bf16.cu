@@ -337,6 +337,34 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// pf3500 (c) STRATA_PLE_EXACT_NT: bf16_gemv_fp32_mmvf_multi over up to NT (16 or 32) rows per launch with RPB output rows per
+// block - the same bf16_f32_mmvf_rows_kernel (plain xor-butterfly warp sums, not the S26 transposed ones, which take at most
+// 32 values per lane; S26 is documented bitwise equal to these). Per output: thread t walks pairs t, t + B, ... with the same
+// two ordered FMAs, the same warp and block reductions - bitwise the 8-row call's; only the weight is read once per NT rows.
+// cfg 1: NT 16 RPB 4 | 2: NT 32 RPB 2 | 3: NT 32 RPB 1 | 4: NT 16 RPB 2. False (nothing launched) when it does not apply.
+int bf16_gemv_fp32_mmvf_wide_rows(int cfg) { return cfg == 1 || cfg == 4 ? 16 : cfg == 2 || cfg == 3 ? 32 : 0; }
+bool bf16_gemv_fp32_mmvf_wide(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                              int64_t n_out, int n_tok, int cfg, void* stream) {
+    const int nt = bf16_gemv_fp32_mmvf_wide_rows(cfg);
+    if (nt == 0 || n_tok < 1 || n_tok > nt || n_in <= 0 || (n_in & 1) != 0 || n_out < 64 || (ldx & 1) != 0 ||
+        n_in > std::numeric_limits<int>::max() || n_out > std::numeric_limits<int>::max() || x == nullptr || w == nullptr ||
+        y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
+        mmvf_block_size(n_in) != 256)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    const int ni = (int) n_in, no = (int) n_out;
+    auto nb = [&](int rpb) { return (unsigned) ((no + rpb - 1) / rpb); };
+    switch (cfg) {
+        case 1: bf16_f32_mmvf_rows_kernel<256, 16, 4><<<nb(4), 256, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok); break;
+        case 2: bf16_f32_mmvf_rows_kernel<256, 32, 2><<<nb(2), 256, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok); break;
+        case 3: bf16_f32_mmvf_rows_kernel<256, 32, 1><<<nb(1), 256, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok); break;
+        default: bf16_f32_mmvf_rows_kernel<256, 16, 2><<<nb(2), 256, 0, st>>>(x, ldx, w, y, ldy, ni, no, n_tok); break;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B (pf3500 c)
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream) {
     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||

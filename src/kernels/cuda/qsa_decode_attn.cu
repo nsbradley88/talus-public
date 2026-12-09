@@ -19,7 +19,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+constexpr int G = (int) strata::core::kCompiledGqa;   // query heads per KV head (FN 24/2 = 12, Qwen4-35B 16/2 = 8)
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
@@ -490,14 +490,15 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
     const auto fold = [&](int c, float v) {
+        // G / 4 broadcast float4 loads (FN 3, Qwen4-35B 2); each accumulator's fmaf sequence is unchanged
+        static_assert(G % 4 == 0, "the fold reads the cell's G weights as float4s");
         const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
-        const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-        acc[0] = fmaf(w0.x, v, acc[0]);  acc[1] = fmaf(w0.y, v, acc[1]);
-        acc[2] = fmaf(w0.z, v, acc[2]);  acc[3] = fmaf(w0.w, v, acc[3]);
-        acc[4] = fmaf(w1.x, v, acc[4]);  acc[5] = fmaf(w1.y, v, acc[5]);
-        acc[6] = fmaf(w1.z, v, acc[6]);  acc[7] = fmaf(w1.w, v, acc[7]);
-        acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
-        acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
+#pragma unroll
+        for (int q = 0; q < G / 4; ++q) {
+            const float4 wq = w4[q];
+            acc[4 * q + 0] = fmaf(wq.x, v, acc[4 * q + 0]);  acc[4 * q + 1] = fmaf(wq.y, v, acc[4 * q + 1]);
+            acc[4 * q + 2] = fmaf(wq.z, v, acc[4 * q + 2]);  acc[4 * q + 3] = fmaf(wq.w, v, acc[4 * q + 3]);
+        }
     };
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);

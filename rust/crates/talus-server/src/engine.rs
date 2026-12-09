@@ -9,6 +9,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "mixed_batch")]
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+#[cfg(not(feature = "mixed_batch"))]
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -135,6 +138,10 @@ impl SamplingParams {
         if let Some(seed) = self.seed {
             if seed > 0 {
                 keys.push_str(&format!(" seed={seed}"));
+            } else if seed == 0 {
+                // an explicit "seed": 0 is a seed: the engines read 0 as "no seed" (clock-seeded), so it goes out as a
+                // fixed stand-in; absent and negative seeds still mean a fresh random seed (llama.cpp's -1)
+                keys.push_str(&format!(" seed={SEED_ZERO_STANDIN}"));
             }
         }
         if !self.checkpoint {
@@ -178,9 +185,16 @@ pub fn gen_value_encode(v: &str) -> String {
     out
 }
 
+/// The engine seed an explicit request `"seed": 0` is sent as. Every engine treats seed 0 as "unset" and seeds
+/// from its clock, so 0 cannot be passed through. The stand-in fits every engine's seed type (u32 for the 27B,
+/// i64 for MiMo / Laguna / DeepSeek, u64 elsewhere); a request with exactly this seed samples the same as seed 0.
+pub const SEED_ZERO_STANDIN: i64 = 0x9E37_79B9;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GenerateRequest {
     pub prompt_ids: Vec<u32>,
+    /// Resized RGB pixel payload for the `GENI ... @px` wire form; `None` sends a plain `GEN` line.
+    pub images: Option<std::sync::Arc<crate::vision::ImageInput>>,
     pub max_new_tokens: usize,
     pub sampling: SamplingParams,
     pub stop_tokens: Vec<u32>,
@@ -312,6 +326,7 @@ pub struct EngineTimings {
     pub predicted_ms: f64,
     pub draft_n: Option<usize>,
     pub draft_accepted: Option<usize>,
+    pub vision_ms: Option<f64>,
     pub finish_reason: String,
 }
 
@@ -325,6 +340,7 @@ impl Default for EngineTimings {
             predicted_ms: 1.0,
             draft_n: None,
             draft_accepted: None,
+            vision_ms: None,
             finish_reason: "stop".to_string(),
         }
     }
@@ -392,6 +408,9 @@ impl EngineTimings {
                 JsonValue::from(self.draft_accepted.unwrap_or(0)),
             );
         }
+        if let Some(vms) = self.vision_ms {
+            obj.insert("vision_ms", JsonValue::from(Self::round1(vms)));
+        }
         obj
     }
 }
@@ -413,6 +432,18 @@ pub struct EngineHealth {
     pub restarting: bool,
 }
 
+/// Per-slot live status reported on `/slots`.
+#[cfg(feature = "mixed_batch")]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SlotInfo {
+    pub id: usize,
+    pub is_processing: bool,
+    pub n_prompt: usize,
+    pub n_decoded: usize,
+    pub cache_n: usize,
+    pub t_start: Option<u64>,
+}
+
 /// Core `Engine` trait for `talus-server`.
 pub trait Engine: Send + Sync {
     fn max_context(&self) -> usize;
@@ -423,6 +454,19 @@ pub trait Engine: Send + Sync {
 
     fn total_slots(&self) -> usize {
         1
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    fn slot_states(&self) -> Vec<SlotInfo> {
+        let n = self.total_slots().max(1);
+        let active = self.in_flight().unwrap_or(0);
+        (0..n)
+            .map(|id| SlotInfo {
+                id,
+                is_processing: id < active,
+                ..SlotInfo::default()
+            })
+            .collect()
     }
 
     fn model_path(&self) -> Option<&str> {
@@ -549,6 +593,9 @@ pub trait Engine: Send + Sync {
     }
 }
 
+/// What the mock engine saw for a `GENI` request: image keys, resized `(w, h)` dimensions, and raw RGB frame bytes.
+pub type MockImages = (Vec<String>, Vec<(u32, u32)>, Vec<u8>);
+
 #[derive(Clone, Debug)]
 struct MockState {
     turn: usize,
@@ -586,6 +633,7 @@ pub struct ScriptedMockEngine {
     /// E6 tests: advertise json_schema support, and the last schema a request carried.
     json_schema_ok: AtomicBool,
     last_json_schema: Mutex<Option<String>>,
+    last_images: Mutex<Option<MockImages>>,
 }
 
 /// The mock's deterministic logprobs for generated step `step` (0-based) choosing `tok`: the token is the top-1.
@@ -657,6 +705,7 @@ impl ScriptedMockEngine {
             score_on: AtomicBool::new(false),
             json_schema_ok: AtomicBool::new(false),
             last_json_schema: Mutex::new(None),
+            last_images: Mutex::new(None),
         }
     }
 
@@ -713,6 +762,11 @@ impl ScriptedMockEngine {
     pub fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
         self
+    }
+
+    /// The last request's image keys, resized `(w, h)` dimensions, and raw RGB frame bytes.
+    pub fn last_images(&self) -> Option<MockImages> {
+        self.last_images.lock().unwrap().clone()
     }
 
     pub fn last_prompt(&self) -> Vec<u32> {
@@ -928,6 +982,7 @@ impl ScriptedMockEngine {
                     .collect();
                 let req = GenerateRequest {
                     prompt_ids: prompt_ids.clone(),
+                    images: None,
                     max_new_tokens,
                     sampling,
                     stop_tokens: self.tok.stop_tokens.clone(),
@@ -1084,6 +1139,10 @@ impl Engine for ScriptedMockEngine {
             let scripts = self.scripts.lock().unwrap();
             let mut st = self.state.lock().unwrap();
             st.last_prompt = req.prompt_ids.clone();
+            *self.last_images.lock().unwrap() = req
+                .images
+                .as_deref()
+                .map(|im| (im.keys.clone(), im.sizes.clone(), im.frame.clone()));
             *self.last_json_schema.lock().unwrap() = req.sampling.json_schema.clone();
 
             let fixed = *self.fixed_cache_n.lock().unwrap();
@@ -1097,6 +1156,26 @@ impl Engine for ScriptedMockEngine {
 
             let tokens = if self.echo_prompt.load(Ordering::Relaxed) {
                 let mut t = req.prompt_ids.clone();
+                t.push(ID_IM_END);
+                t
+            } else if std::env::var_os("TALUS_MOCK_SAMPLED").is_some()
+                && req.sampling.temperature > 0.0
+            {
+                // seed tests: sampled replies with the real engines' seed rule (> 0 seeds, else the clock)
+                let mut x: u64 = match req.sampling.seed {
+                    Some(s) if s > 0 => s as u64,
+                    _ => std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos() as u64)
+                        .unwrap_or(1),
+                } | 1;
+                let mut t = Vec::with_capacity(33);
+                for _ in 0..32 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    t.push(97 + (x % 26) as u32);
+                }
                 t.push(ID_IM_END);
                 t
             } else {
@@ -1206,6 +1285,7 @@ impl Engine for ScriptedMockEngine {
             predicted_ms: elapsed_ms,
             draft_n,
             draft_accepted,
+            vision_ms: req.images.as_deref().map(|im| im.prep_ms().max(0.1)),
             finish_reason,
         })
     }
@@ -1302,10 +1382,245 @@ fn parse_score_cmd(line: &str) -> Result<ScoreRequest, String> {
     })
 }
 
+#[cfg(feature = "mixed_batch")]
+/// Events routed to a single batch slot by the background stdout demuxer.
+#[derive(Debug)]
+enum SlotEvent {
+    Token(u32),
+    Done {
+        #[allow(dead_code)]
+        produced: usize,
+        finish: String,
+        ms: f64,
+    },
+    Eof,
+}
+
+#[cfg(feature = "mixed_batch")]
+/// Child stdout reader: direct `BufReader` for 1-slot engines, or background-demuxed channels for `--batch N >= 2`.
+enum StdoutChannel {
+    Direct(BufReader<ChildStdout>),
+    Demuxed {
+        ctl_rx: mpsc::Receiver<Option<String>>,
+        slot_rxs: Vec<Arc<Mutex<mpsc::Receiver<SlotEvent>>>>,
+    },
+}
+
+#[cfg(feature = "mixed_batch")]
+impl StdoutChannel {
+    /// Read one control-plane line (blocking). Returns `Ok(None)` on EOF.
+    fn read_ctl_line(&mut self) -> Result<Option<String>, EngineError> {
+        match self {
+            StdoutChannel::Direct(r) => {
+                let mut line = String::new();
+                let n = r.read_line(&mut line).map_err(|e| {
+                    EngineError::EngineDied(format!("engine stdout read failed: {e}"))
+                })?;
+                if n == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(line))
+                }
+            }
+            StdoutChannel::Demuxed { ctl_rx, .. } => match ctl_rx.recv() {
+                Ok(Some(line)) => Ok(Some(line)),
+                Ok(None) | Err(_) => Ok(None),
+            },
+        }
+    }
+
+    /// Read one control-plane line with a timeout (only meaningful in `Demuxed` mode; `Direct` blocks).
+    /// Returns `Ok(Some(Some(line)))` on line, `Ok(Some(None))` on EOF, `Ok(None)` on timeout.
+    fn read_ctl_line_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<Option<String>>, EngineError> {
+        match self {
+            StdoutChannel::Direct(_) => self.read_ctl_line().map(Some),
+            StdoutChannel::Demuxed { ctl_rx, .. } => match ctl_rx.recv_timeout(timeout) {
+                Ok(line) => Ok(Some(line)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(Some(None)),
+            },
+        }
+    }
+
+    fn slot_rx(&self, slot: usize) -> Option<Arc<Mutex<mpsc::Receiver<SlotEvent>>>> {
+        match self {
+            StdoutChannel::Direct(_) => None,
+            StdoutChannel::Demuxed { slot_rxs, .. } => slot_rxs.get(slot).cloned(),
+        }
+    }
+}
+
+#[cfg(feature = "mixed_batch")]
+/// Spawn the background stdout demuxer thread for multi-slot (`batch_slots >= 2`) engines.
+fn spawn_stdout_demux(mut reader: BufReader<ChildStdout>, n_slots: usize) -> StdoutChannel {
+    let (ctl_tx, ctl_rx) = mpsc::channel::<Option<String>>();
+    let mut slot_txs = Vec::with_capacity(n_slots);
+    let mut slot_rxs = Vec::with_capacity(n_slots);
+    for _ in 0..n_slots {
+        let (tx, rx) = mpsc::channel::<SlotEvent>();
+        slot_txs.push(tx);
+        slot_rxs.push(Arc::new(Mutex::new(rx)));
+    }
+    let spawned = thread::Builder::new()
+        .name("engine-stdout-demux".to_string())
+        .spawn(move || {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if let Some(rest) = trimmed.strip_prefix("BT ") {
+                            let mut f = rest.split_whitespace();
+                            if let (Some(sb), Some(st)) = (f.next(), f.next()) {
+                                if let (Ok(slot), Ok(tok)) =
+                                    (sb.parse::<usize>(), st.parse::<u32>())
+                                {
+                                    if let Some(tx) = slot_txs.get(slot) {
+                                        let _ = tx.send(SlotEvent::Token(tok));
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if let Some(rest) = trimmed.strip_prefix("BDONE ") {
+                            let f: Vec<&str> = rest.split_whitespace().collect();
+                            if let Some(slot) = f.first().and_then(|s| s.parse::<usize>().ok()) {
+                                let produced =
+                                    f.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                                let finish = f.get(2).copied().unwrap_or("stop").to_string();
+                                let ms =
+                                    f.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                                if let Some(tx) = slot_txs.get(slot) {
+                                    let _ = tx.send(SlotEvent::Done {
+                                        produced,
+                                        finish,
+                                        ms,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                        if ctl_tx.send(Some(line.clone())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = ctl_tx.send(None);
+            for tx in &slot_txs {
+                let _ = tx.send(SlotEvent::Eof);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[talus-server] warning: cannot start stdout demux thread: {e}");
+    }
+    StdoutChannel::Demuxed { ctl_rx, slot_rxs }
+}
+
+#[cfg(feature = "mixed_batch")]
+/// Multi-slot pool bookkeeping (guarded by `Mutex<SlotPool>` + `Condvar`).
+struct SlotPool {
+    busy: Vec<bool>,
+    held_prefix: Vec<Vec<u32>>,
+    last_used: Vec<u64>,
+    live: Vec<SlotInfo>,
+    use_seq: u64,
+    /// Number of requests currently waiting to enter the control plane or waiting for a free slot.
+    waiting: usize,
+}
+
+#[cfg(feature = "mixed_batch")]
+impl SlotPool {
+    fn new(n_slots: usize) -> Self {
+        let live = (0..n_slots)
+            .map(|id| SlotInfo {
+                id,
+                ..SlotInfo::default()
+            })
+            .collect();
+        Self {
+            busy: vec![false; n_slots],
+            held_prefix: vec![Vec::new(); n_slots],
+            last_used: vec![0; n_slots],
+            live,
+            use_seq: 0,
+            waiting: 0,
+        }
+    }
+
+    fn busy_count(&self) -> usize {
+        self.busy.iter().filter(|&&b| b).count()
+    }
+
+    /// Pick a free slot: longest common prefix match with `prompt`, else least-recently used.
+    fn pick_slot(&self, prompt: &[u32]) -> Option<usize> {
+        let mut best_match: Option<(usize, usize)> = None; // (slot, common_prefix_len)
+        let mut lru: Option<(usize, u64)> = None;
+        for (i, &is_busy) in self.busy.iter().enumerate() {
+            if is_busy {
+                continue;
+            }
+            let held = &self.held_prefix[i];
+            if !held.is_empty() {
+                let common = held
+                    .iter()
+                    .zip(prompt.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if common > 0 && best_match.is_none_or(|(_, bl)| common > bl) {
+                    best_match = Some((i, common));
+                }
+            }
+            if lru.is_none_or(|(_, lu)| self.last_used[i] < lu) {
+                lru = Some((i, self.last_used[i]));
+            }
+        }
+        best_match.map(|(i, _)| i).or_else(|| lru.map(|(i, _)| i))
+    }
+
+    fn mark_busy(&mut self, slot: usize, n_prompt: usize) {
+        self.busy[slot] = true;
+        self.held_prefix[slot].clear();
+        self.live[slot] = SlotInfo {
+            id: slot,
+            is_processing: true,
+            n_prompt,
+            n_decoded: 0,
+            cache_n: 0,
+            t_start: Some(crate::json::unix_timestamp_secs().max(0) as u64),
+        };
+    }
+
+    fn mark_free(&mut self, slot: usize, held: Vec<u32>) {
+        self.use_seq += 1;
+        self.last_used[slot] = self.use_seq;
+        self.busy[slot] = false;
+        self.held_prefix[slot] = held;
+        self.live[slot].is_processing = false;
+        self.live[slot].t_start = None;
+    }
+
+    fn reset_all(&mut self) {
+        for i in 0..self.busy.len() {
+            self.busy[i] = false;
+            self.held_prefix[i].clear();
+            self.live[i].is_processing = false;
+            self.live[i].t_start = None;
+        }
+    }
+}
+
 struct SubprocessHandle {
     child: Child,
     stdin: Arc<Mutex<EngineStdin>>,
+    #[cfg(not(feature = "mixed_batch"))]
     stdout: BufReader<ChildStdout>,
+    #[cfg(feature = "mixed_batch")]
+    stdout: StdoutChannel,
     /// Keeps the engine's keeper thread alive (see [`spawn_kept`]); declared last, so it drops after `child`.
     _keeper: std::sync::mpsc::Sender<()>,
 }
@@ -1368,7 +1683,23 @@ pub struct StdioSubprocessEngine {
     max_context: usize,
     stop_token: Option<u32>,
     info: HashMap<String, String>,
+    /// Number of concurrent batch slots announced via `INFO batch_slots=N` (1 = solo only).
+    #[cfg(feature = "mixed_batch")]
+    batch_slots: usize,
+    /// Whether the engine supports restoring a slot's KV cache back to the solo path (`INFO slot_cache=1`).
+    #[cfg(feature = "mixed_batch")]
+    slot_cache: bool,
+    /// Multi-slot pool state (used when `batch_slots >= 2`).
+    #[cfg(feature = "mixed_batch")]
+    slot_pool: Mutex<SlotPool>,
+    #[cfg(feature = "mixed_batch")]
+    slot_cv: Condvar,
+    /// T21-U50 guard: generated tokens that continuation legs re-read through the prompt path (should stay 0).
+    #[cfg(feature = "mixed_batch")]
+    reread_generated: AtomicUsize,
     /// The running engine process; None after `unload` until the next `load` or request.
+    /// In batch mode (`batch_slots >= 2`), this mutex serializes ONLY control-plane operations (prompt read /
+    /// `GEN` / `BGEN` admission / `SAVE` / `SCORE`), NOT decoding slots!
     proc: Mutex<Option<SubprocessHandle>>,
     /// Pid of the running process, 0 while unloaded.
     pid: std::sync::atomic::AtomicU32,
@@ -1377,8 +1708,39 @@ pub struct StdioSubprocessEngine {
     /// The engine's last stderr lines (filled by the stderr tee; read when it crashes).
     stderr_tail: Arc<Mutex<std::collections::VecDeque<String>>>,
     crash: Mutex<CrashState>,
-    /// Requests holding `proc` (0 or 1): the rest of the server's active requests are queued.
+    /// Active requests inside the engine (control-plane + decoding batch slots).
     busy: AtomicUsize,
+}
+
+#[cfg(feature = "mixed_batch")]
+/// T21-U50 guard: how many already-generated tokens a continuation leg (a request's prompt plus its tokens so far, sent again
+/// after a promotion / demotion / re-admission) read through the prompt path instead of resuming from the engine's state.
+/// `orig` = the request's own prompt, `prompt_tokens` / `reused` = the leg's DONE fields. The leg's last token is always read
+/// (it was emitted but not fed), so a healthy continuation gives 0. More means the slot's history did not prefix the leg and
+/// the generated tokens went through prefill numerics: greedy output can change (the cause of the the desktop divergences).
+pub fn generated_reread(orig: usize, prompt_tokens: usize, reused: usize) -> usize {
+    if prompt_tokens <= orig {
+        return 0;
+    }
+    prompt_tokens
+        .saturating_sub(reused.max(orig))
+        .saturating_sub(1)
+}
+
+#[cfg(feature = "mixed_batch")]
+fn join_u32_csv(ids: &[u32]) -> String {
+    ids.iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(feature = "mixed_batch")]
+fn send_bstop(stdin: &Arc<Mutex<EngineStdin>>, slot: usize) {
+    if let Ok(mut s) = stdin.lock() {
+        let _ = writeln!(s, "BSTOP {slot}");
+        let _ = s.flush();
+    }
 }
 
 /// Prefix of the error when the command could not be written: the engine never saw the request, so it can be sent again
@@ -1517,6 +1879,15 @@ impl StdioSubprocessEngine {
             Self::start(&exe_path, args, env, cwd, log, default_ctx, &stderr_tail)?;
         let mut tok = ByteTokenizer::new();
         tok.stop_tokens = ready.stop_token.into_iter().collect();
+        #[cfg(feature = "mixed_batch")]
+        let batch_slots = ready
+            .info
+            .get("batch_slots")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        #[cfg(feature = "mixed_batch")]
+        let slot_cache = ready.info.get("slot_cache").is_some_and(|v| v == "1");
         let engine = Self {
             exe: exe_path,
             args: args.to_vec(),
@@ -1528,6 +1899,16 @@ impl StdioSubprocessEngine {
             max_context: ready.max_context,
             stop_token: ready.stop_token,
             info: ready.info,
+            #[cfg(feature = "mixed_batch")]
+            batch_slots,
+            #[cfg(feature = "mixed_batch")]
+            slot_cache,
+            #[cfg(feature = "mixed_batch")]
+            slot_pool: Mutex::new(SlotPool::new(batch_slots)),
+            #[cfg(feature = "mixed_batch")]
+            slot_cv: Condvar::new(),
+            #[cfg(feature = "mixed_batch")]
+            reread_generated: AtomicUsize::new(0),
             proc: Mutex::new(None),
             pid: std::sync::atomic::AtomicU32::new(0),
             stdin_cancel: Mutex::new(None),
@@ -1648,11 +2029,27 @@ impl StdioSubprocessEngine {
             }
         }
 
+        #[cfg(feature = "mixed_batch")]
+        let batch_slots = info
+            .get("batch_slots")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1)
+            .max(1);
+        #[cfg(feature = "mixed_batch")]
+        let stdout_ch = if batch_slots >= 2 {
+            spawn_stdout_demux(reader, batch_slots)
+        } else {
+            StdoutChannel::Direct(reader)
+        };
+
         Ok((
             SubprocessHandle {
                 child,
                 stdin: Arc::new(Mutex::new(EngineStdin(Some(stdin)))),
+                #[cfg(not(feature = "mixed_batch"))]
                 stdout: reader,
+                #[cfg(feature = "mixed_batch")]
+                stdout: stdout_ch,
                 _keeper: keeper,
             },
             Ready {
@@ -1667,6 +2064,10 @@ impl StdioSubprocessEngine {
     fn install(&self, slot: &mut Option<SubprocessHandle>, handle: SubprocessHandle) {
         *self.stdin_cancel.lock().unwrap() = Some(handle.stdin.clone());
         self.pid.store(handle.child.id(), Ordering::SeqCst);
+        #[cfg(feature = "mixed_batch")]
+        self.slot_pool.lock().unwrap().reset_all();
+        #[cfg(feature = "mixed_batch")]
+        self.slot_cv.notify_all();
         *slot = Some(handle);
     }
 
@@ -1866,18 +2267,29 @@ impl StdioSubprocessEngine {
                 .map_err(|e| EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}")))?;
         }
         let mut positions = Vec::with_capacity(req.continuation_ids.len());
+        #[cfg(not(feature = "mixed_batch"))]
         let mut line = String::new();
         loop {
+            #[cfg(not(feature = "mixed_batch"))]
             line.clear();
+            #[cfg(not(feature = "mixed_batch"))]
             let n = handle
                 .stdout
                 .read_line(&mut line)
                 .map_err(|e| EngineError::EngineDied(format!("engine stdout read failed: {e}")))?;
+            #[cfg(not(feature = "mixed_batch"))]
             if n == 0 {
                 return Err(EngineError::EngineDied(
                     "the engine process ended unexpectedly".to_string(),
                 ));
             }
+            #[cfg(feature = "mixed_batch")]
+            let Some(line) = handle.stdout.read_ctl_line()?
+            else {
+                return Err(EngineError::EngineDied(
+                    "the engine process ended unexpectedly".to_string(),
+                ));
+            };
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("S ") {
                 let p = ScorePosition::parse_s(rest).ok_or_else(|| {
@@ -1920,19 +2332,35 @@ impl StdioSubprocessEngine {
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let cmd = format!("GEN {}{} {}\n", req.max_new_tokens, keys, csv_ids);
+        let cmd = match req.images.as_deref() {
+            Some(im) => format!(
+                "GENI {}{} {} {}\n",
+                req.max_new_tokens,
+                keys,
+                im.geni_args(),
+                csv_ids
+            ),
+            None => format!("GEN {}{} {}\n", req.max_new_tokens, keys, csv_ids),
+        };
         {
             let mut stdin = handle.stdin.lock().unwrap();
             stdin
                 .write_all(cmd.as_bytes())
-                .and_then(|_| stdin.flush())
+                .and_then(|_| {
+                    if let Some(im) = req.images.as_deref() {
+                        stdin.write_all(&im.frame)?;
+                    }
+                    stdin.flush()
+                })
                 .map_err(|e| EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}")))?;
         }
 
         let mut reused = 0usize;
         let mut stop_sent = false;
+        #[cfg(not(feature = "mixed_batch"))]
         let mut line = String::new();
         let mut pending_lp: Option<TokenLogprob> = None;
+        let mut vision_ms: Option<f64> = None;
 
         // nothing from the engine for this request yet
         let mut answered = false;
@@ -1945,11 +2373,14 @@ impl StdioSubprocessEngine {
                 }
                 stop_sent = true;
             }
+            #[cfg(not(feature = "mixed_batch"))]
             line.clear();
+            #[cfg(not(feature = "mixed_batch"))]
             let n = handle
                 .stdout
                 .read_line(&mut line)
                 .map_err(|e| EngineError::EngineDied(format!("engine stdout read failed: {e}")))?;
+            #[cfg(not(feature = "mixed_batch"))]
             if n == 0 {
                 // no word from the engine right after the write: it was on its way out when the command arrived
                 let resend = !answered && written_at.elapsed() <= RESEND_WINDOW;
@@ -1959,6 +2390,17 @@ impl StdioSubprocessEngine {
                     "the engine process ended unexpectedly".to_string()
                 }));
             }
+            #[cfg(feature = "mixed_batch")]
+            let Some(line) = handle.stdout.read_ctl_line()?
+            else {
+                // no word from the engine right after the write: it was on its way out when the command arrived
+                let resend = !answered && written_at.elapsed() <= RESEND_WINDOW;
+                return Err(EngineError::EngineDied(if resend {
+                    ENDED_BEFORE_ANSWERING.to_string()
+                } else {
+                    "the engine process ended unexpectedly".to_string()
+                }));
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1966,6 +2408,8 @@ impl StdioSubprocessEngine {
             answered = true;
             if let Some(rest) = trimmed.strip_prefix("L ") {
                 pending_lp = TokenLogprob::parse_l(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                vision_ms = rest.trim().parse::<f64>().ok();
             } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
                 reused = rest.trim().parse::<usize>().unwrap_or(0);
             } else if let Some(rest) = trimmed.strip_prefix("PP ") {
@@ -2022,6 +2466,13 @@ impl StdioSubprocessEngine {
                 } else {
                     (None, None, reused)
                 };
+                for tok in &f[5..] {
+                    if let Some(v) = tok.strip_prefix("vision_ms=") {
+                        if let Ok(ms) = v.parse::<f64>() {
+                            vision_ms = Some(ms);
+                        }
+                    }
+                }
                 let cache_n = done_reused.min(prompt_tokens);
                 let prompt_n = prompt_tokens.saturating_sub(cache_n);
                 return Ok(EngineTimings {
@@ -2032,6 +2483,7 @@ impl StdioSubprocessEngine {
                     predicted_ms,
                     draft_n,
                     draft_accepted,
+                    vision_ms,
                     finish_reason: if stop_sent && finish == "cancel" {
                         if cancel.load(Ordering::Relaxed) {
                             "cancel".to_string()
@@ -2046,6 +2498,752 @@ impl StdioSubprocessEngine {
                 return Err(EngineError::InvalidRequest(rest.trim().to_string()));
             }
         }
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    /// True if a request uses features not supported in multi-slot batch windows (logprobs, JSON schema grammar,
+    /// or non-default repetition/frequency/presence penalties) and must run on the solo `GEN` path.
+    fn needs_solo_path(req: &GenerateRequest) -> bool {
+        // T21-U50: a seeded sampled request too. Batch windows draw each row from the target logits with
+        // Philox(seed, position) and keep the drafts that match; the solo windows sample with the drafts' rejection
+        // rule, so the same seed gives other text in a batch slot (desktop check: 0/6 beside other clients,
+        // first difference 0-25 tokens into the batch leg). On the solo path (where the batch slots wait for it) the
+        // same seed and request repeat whatever the other clients do.
+        let seeded_sampled =
+            req.sampling.temperature > 0.0 && req.sampling.seed.is_some_and(|s| s >= 0);
+        seeded_sampled
+            || req.sampling.logprobs.is_some()
+            || req.sampling.json_schema.is_some()
+            || (req.sampling.repeat_penalty - 1.0).abs() > f64::EPSILON
+            || req.sampling.frequency_penalty.abs() > f64::EPSILON
+            || req.sampling.presence_penalty.abs() > f64::EPSILON
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    fn may_go_solo(&self, left: usize, solo_again: usize, has_images: bool) -> bool {
+        const SOLO_AGAIN_MAX: usize = 2;
+        const SOLO_AGAIN_MIN_LEFT: usize = 32;
+        if has_images
+            || solo_again >= SOLO_AGAIN_MAX
+            || left < SOLO_AGAIN_MIN_LEFT
+            || !self.slot_cache
+        {
+            return false;
+        }
+        if std::env::var("STRATA_PARALLEL_SOLO").is_ok_and(|v| v == "0") {
+            return false;
+        }
+        let pool = self.slot_pool.lock().unwrap();
+        pool.busy_count() == 1 && pool.waiting == 0
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    /// Multi-slot (`--batch N >= 2`) generation with dynamic solo↔batch promotion/demotion, per-slot `BT`/`BDONE`
+    /// streaming, per-slot `BSTOP` cancellation, and deadlock-free slot acquisition.
+    fn generate_batched(
+        &self,
+        req: &GenerateRequest,
+        cancel: Arc<AtomicBool>,
+        on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<EngineTimings, EngineError> {
+        const BGEN_REFUSALS_MAX: usize = 6;
+
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let _busy = BusyGuard(&self.busy);
+
+        // Unsupported batch features (logprobs, json_schema, penalties): run cleanly on solo GEN under ctl lock.
+        if Self::needs_solo_path(req) || req.images.is_some() {
+            let mut proc_guard = self.proc.lock().unwrap();
+            if req.images.is_some() {
+                // T21-U50: an image request runs alone. The engine keeps ONE position table (M-RoPE, 3-D positions for
+                // picture cells) for every session, batch slots included: written for a picture, it moved the other
+                // slots' rows (desktop check: the image answer was right, the text slots beside it 11/12 and
+                // 9/12). With the control lock held no request is admitted; the slots decoding finish (or return to
+                // solo, which needs this lock and so waits); then the picture request runs as a solo GEN, and the next
+                // request resets the table before any batch window runs again.
+                let mut pool = self.slot_pool.lock().unwrap();
+                while pool.busy_count() > 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    pool = self
+                        .slot_cv
+                        .wait_timeout(pool, Duration::from_millis(50))
+                        .unwrap()
+                        .0;
+                }
+            }
+            let handle = self.running(&mut proc_guard)?;
+            let mut res = self.generate_on(handle, req, cancel.clone(), on_token, on_progress);
+            self.settle_after_error(&mut proc_guard, res.as_ref().err());
+            if never_reached_engine(res.as_ref().err()) {
+                let handle = self.running(&mut proc_guard)?;
+                res = self.generate_on(handle, req, cancel, on_token, on_progress);
+                self.after_resend(&mut proc_guard, res.as_ref().err());
+            }
+            return res;
+        }
+
+        let keys = req.sampling.to_gen_keys();
+        let mut out: Vec<u32> = Vec::new();
+        let mut prompt: Vec<u32> = req.prompt_ids.clone();
+        let mut left: usize = req.max_new_tokens;
+        let mut solo_again: usize = 0;
+
+        // Cumulative timings carried across solo↔batch legs.
+        let mut first_cache_n: Option<usize> = None;
+        let mut first_prompt_n: Option<usize> = None;
+        let mut total_prompt_ms: f64 = 0.0;
+        let mut total_predicted_ms: f64 = 0.0;
+        let mut total_draft_n: Option<usize> = None;
+        let mut total_draft_acc: Option<usize> = None;
+        let mut vision_ms: Option<f64> = None;
+
+        // Acquire control-plane lock (`self.proc`), announcing our presence in `slot_pool.waiting` while waiting
+        // so an active solo `GEN` notices and promotes to a batch slot.
+        let acquire_ctl = |cancel: &Arc<AtomicBool>| -> Result<
+            std::sync::MutexGuard<'_, Option<SubprocessHandle>>,
+            EngineError,
+        > {
+            {
+                let mut pool = self.slot_pool.lock().unwrap();
+                pool.waiting += 1;
+                self.slot_cv.notify_all();
+            }
+            let guard = self.proc.lock().unwrap();
+            {
+                let mut pool = self.slot_pool.lock().unwrap();
+                pool.waiting = pool.waiting.saturating_sub(1);
+            }
+            if cancel.load(Ordering::Relaxed) {
+                drop(guard);
+                return Err(EngineError::Cancelled);
+            }
+            Ok(guard)
+        };
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+
+            let mut proc_guard = acquire_ctl(&cancel)?;
+            // Ensure engine process is alive (restarts if unloaded/crashed).
+            let _ = self.running(&mut proc_guard)?;
+
+            let alone = {
+                let pool = self.slot_pool.lock().unwrap();
+                pool.busy_count() == 0 && pool.waiting == 0
+            };
+
+            // ── Solo leg: run plain GEN when alone for zero C=1 overhead ──────────────────────────
+            if alone && left > 1 {
+                let handle = proc_guard.as_mut().expect("running above");
+                let csv_ids = join_u32_csv(&prompt);
+                let cmd = match req.images.as_deref() {
+                    Some(im) => format!("GENI {left}{keys} {} {csv_ids}\n", im.geni_args()),
+                    None => format!("GEN {left}{keys} {csv_ids}\n"),
+                };
+                {
+                    let mut stdin = handle.stdin.lock().unwrap();
+                    stdin
+                        .write_all(cmd.as_bytes())
+                        .and_then(|_| {
+                            if let Some(im) = req.images.as_deref() {
+                                stdin.write_all(&im.frame)?;
+                            }
+                            stdin.flush()
+                        })
+                        .map_err(|e| {
+                            EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}"))
+                        })?;
+                }
+
+                let mut reused = 0usize;
+                let mut stop_sent = false;
+                let mut saw_engine_line = false;
+                let mut promoted = false;
+                let mut consumer_stopped = false;
+                let mut hit_eos = false;
+                let leg_timings: EngineTimings;
+
+                loop {
+                    let others_waiting = self.slot_pool.lock().unwrap().waiting > 0;
+                    // Wait until the engine has acknowledged this GEN (PP/RESUME/VMS/T) before sending
+                    // promotion STOP, so generate.cpp's `stop_req.store(false)` at GEN entry cannot swallow it!
+                    if !stop_sent
+                        && (cancel.load(Ordering::Relaxed) || (others_waiting && saw_engine_line))
+                    {
+                        if let Ok(mut stdin) = handle.stdin.lock() {
+                            let _ = stdin.write_all(b"STOP\n");
+                            let _ = stdin.flush();
+                        }
+                        stop_sent = true;
+                        if others_waiting && !cancel.load(Ordering::Relaxed) {
+                            promoted = true;
+                        }
+                    }
+
+                    let line_opt = match handle
+                        .stdout
+                        .read_ctl_line_timeout(Duration::from_millis(5))?
+                    {
+                        None => continue, // timeout: re-check cancel & waiting
+                        Some(opt) => opt,
+                    };
+                    let Some(line) = line_opt else {
+                        let err = EngineError::EngineDied(
+                            "the engine process ended unexpectedly".to_string(),
+                        );
+                        self.settle_after_error(&mut proc_guard, Some(&err));
+                        return Err(err);
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    saw_engine_line = true;
+                    if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                        vision_ms = rest.trim().parse::<f64>().ok();
+                    } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
+                        reused = rest.trim().parse::<usize>().unwrap_or(0);
+                    } else if let Some(rest) = trimmed.strip_prefix("PP ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        if f.len() >= 2 {
+                            let read = f[0].parse::<usize>().unwrap_or(0);
+                            let total = f[1].parse::<usize>().unwrap_or(0);
+                            on_progress(reused + read, total);
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("T ") {
+                        if let Ok(tok_id) = rest.trim().parse::<u32>() {
+                            if (self.tok.is_stop_token(tok_id) || req.stop_tokens.contains(&tok_id))
+                                && !req.sampling.ignore_eos
+                            {
+                                hit_eos = true;
+                                if !stop_sent {
+                                    if let Ok(mut stdin) = handle.stdin.lock() {
+                                        let _ = stdin.write_all(b"STOP\n");
+                                        let _ = stdin.flush();
+                                    }
+                                    stop_sent = true;
+                                }
+                            } else if !consumer_stopped && !cancel.load(Ordering::Relaxed) {
+                                out.push(tok_id);
+                                if !on_token(tok_id, None) {
+                                    consumer_stopped = true;
+                                    if !stop_sent {
+                                        if let Ok(mut stdin) = handle.stdin.lock() {
+                                            let _ = stdin.write_all(b"STOP\n");
+                                            let _ = stdin.flush();
+                                        }
+                                        stop_sent = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        if f.len() < 5 {
+                            return Err(EngineError::EngineDied(format!(
+                                "malformed DONE line: {trimmed}"
+                            )));
+                        }
+                        let predicted_n = f[0].parse::<usize>().unwrap_or(0);
+                        let prompt_tokens = f[1].parse::<usize>().unwrap_or(prompt.len());
+                        let prompt_ms = f[2].parse::<f64>().unwrap_or(0.0);
+                        let predicted_ms = f[3].parse::<f64>().unwrap_or(0.0);
+                        let finish = f[4].to_string();
+                        if finish == "nonfinite" {
+                            return Err(EngineError::NonFinite(
+                                "the engine encountered non-finite logits".to_string(),
+                            ));
+                        }
+                        let (da, dn, done_reused) = if f.len() >= 8 {
+                            (
+                                Some(f[5].parse::<usize>().unwrap_or(0)),
+                                Some(f[6].parse::<usize>().unwrap_or(0)),
+                                f[7].parse::<usize>().unwrap_or(reused),
+                            )
+                        } else {
+                            (None, None, reused)
+                        };
+                        self.note_reread(
+                            req.prompt_ids.len(),
+                            prompt_tokens,
+                            done_reused,
+                            "solo GEN",
+                        );
+                        let cache_n = done_reused.min(prompt_tokens);
+                        let prompt_n = prompt_tokens.saturating_sub(cache_n);
+                        leg_timings = EngineTimings {
+                            cache_n,
+                            prompt_n,
+                            prompt_ms,
+                            predicted_n,
+                            predicted_ms,
+                            draft_n: dn,
+                            draft_accepted: da,
+                            vision_ms,
+                            finish_reason: if consumer_stopped && finish == "cancel" {
+                                "stop".to_string()
+                            } else {
+                                finish
+                            },
+                        };
+                        break;
+                    } else if let Some(rest) = trimmed.strip_prefix("ERR") {
+                        return Err(EngineError::InvalidRequest(rest.trim().to_string()));
+                    }
+                }
+
+                // Accumulate timings from solo leg.
+                if first_cache_n.is_none() {
+                    first_cache_n = Some(leg_timings.cache_n);
+                    first_prompt_n = Some(leg_timings.prompt_n);
+                }
+                total_prompt_ms += leg_timings.prompt_ms;
+                total_predicted_ms += leg_timings.predicted_ms;
+                if let Some(dn) = leg_timings.draft_n {
+                    *total_draft_n.get_or_insert(0) += dn;
+                }
+                if let Some(da) = leg_timings.draft_accepted {
+                    *total_draft_acc.get_or_insert(0) += da;
+                }
+
+                left = req.max_new_tokens.saturating_sub(out.len());
+                if !promoted
+                    || cancel.load(Ordering::Relaxed)
+                    || consumer_stopped
+                    || hit_eos
+                    || left == 0
+                    || leg_timings.finish_reason == "stop"
+                    || leg_timings.finish_reason == "length"
+                {
+                    return Ok(EngineTimings {
+                        cache_n: first_cache_n.unwrap_or(0),
+                        prompt_n: first_prompt_n.unwrap_or(req.prompt_ids.len()),
+                        prompt_ms: total_prompt_ms,
+                        predicted_n: out.len(),
+                        predicted_ms: total_predicted_ms,
+                        draft_n: total_draft_n,
+                        draft_accepted: total_draft_acc,
+                        vision_ms,
+                        finish_reason: leg_timings.finish_reason,
+                    });
+                }
+
+                // Promoted to batch slot: continue from orig prompt + tokens already generated.
+                prompt = req.prompt_ids.clone();
+                prompt.extend_from_slice(&out);
+            }
+
+            // ── Batch admission (`BGEN`) ──────────────────────────────────────────────────────────
+            let mut refusals = 0usize;
+            let chosen_slot: usize;
+            let mut cont_in_slot = false;
+            let mut admit_finish = "stop".to_string();
+            let mut consumer_stopped = false;
+            let mut hit_eos = false;
+
+            loop {
+                // Pick a free slot; if none free, MUST release `proc_guard` (`ctl_mu`) before waiting
+                // on `slot_cv` so a yielded or finishing request is never deadlocked!
+                let slot = loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    {
+                        let mut pool = self.slot_pool.lock().unwrap();
+                        if let Some(s) = pool.pick_slot(&prompt) {
+                            pool.mark_busy(s, prompt.len());
+                            break s;
+                        }
+                    }
+                    // No free slot: drop control-plane lock while waiting!
+                    drop(proc_guard);
+                    {
+                        let pool = self.slot_pool.lock().unwrap();
+                        if pool.pick_slot(&prompt).is_none() {
+                            let _ = self
+                                .slot_cv
+                                .wait_timeout(pool, Duration::from_millis(50))
+                                .unwrap();
+                        }
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    proc_guard = acquire_ctl(&cancel)?;
+                    let _ = self.running(&mut proc_guard)?;
+                };
+
+                let handle = proc_guard.as_mut().expect("running above");
+                // Drain any stale events left in this slot's channel.
+                if let Some(rx_arc) = handle.stdout.slot_rx(slot) {
+                    if let Ok(rx) = rx_arc.lock() {
+                        while rx.try_recv().is_ok() {}
+                    }
+                }
+
+                let csv_ids = join_u32_csv(&prompt);
+                let cmd = match req.images.as_deref() {
+                    Some(im) => format!("BGENI {slot} {left}{keys} {} {csv_ids}\n", im.geni_args()),
+                    None => format!("BGEN {slot} {left}{keys} {csv_ids}\n"),
+                };
+                if let Err(e) = {
+                    let mut stdin = handle.stdin.lock().unwrap();
+                    stdin.write_all(cmd.as_bytes()).and_then(|_| {
+                        if let Some(im) = req.images.as_deref() {
+                            stdin.write_all(&im.frame)?;
+                        }
+                        stdin.flush()
+                    })
+                } {
+                    self.free_slot(slot, Vec::new());
+                    let err = EngineError::EngineDied(format!("{STDIN_WRITE_FAILED}: {e}"));
+                    self.settle_after_error(&mut proc_guard, Some(&err));
+                    return Err(err);
+                }
+
+                let mut reused = 0usize;
+                let mut stop_sent = false;
+                let mut refused_slot = false;
+                let mut yielded_pos: Option<usize> = None;
+                let mut admit_done_finish: Option<String> = None;
+
+                loop {
+                    if cancel.load(Ordering::Relaxed) && !stop_sent {
+                        if let Ok(mut stdin) = handle.stdin.lock() {
+                            let _ = stdin.write_all(b"STOP\n");
+                            let _ = stdin.flush();
+                        }
+                        stop_sent = true;
+                    }
+                    let line_opt = match handle
+                        .stdout
+                        .read_ctl_line_timeout(Duration::from_millis(10))?
+                    {
+                        None => continue,
+                        Some(opt) => opt,
+                    };
+                    let Some(line) = line_opt else {
+                        self.free_slot(slot, Vec::new());
+                        let err = EngineError::EngineDied(
+                            "the engine process ended unexpectedly".to_string(),
+                        );
+                        self.settle_after_error(&mut proc_guard, Some(&err));
+                        return Err(err);
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(rest) = trimmed.strip_prefix("VMS ") {
+                        vision_ms = rest.trim().parse::<f64>().ok();
+                    } else if let Some(rest) = trimmed.strip_prefix("RESUME ") {
+                        reused = rest.trim().parse::<usize>().unwrap_or(0);
+                        let mut pool = self.slot_pool.lock().unwrap();
+                        pool.live[slot].cache_n = reused;
+                    } else if let Some(rest) = trimmed.strip_prefix("PP ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        if f.len() >= 2 {
+                            let read = f[0].parse::<usize>().unwrap_or(0);
+                            let total = f[1].parse::<usize>().unwrap_or(0);
+                            on_progress(reused + read, total);
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("T ") {
+                        if let Ok(tok_id) = rest.trim().parse::<u32>() {
+                            if (self.tok.is_stop_token(tok_id) || req.stop_tokens.contains(&tok_id))
+                                && !req.sampling.ignore_eos
+                            {
+                                hit_eos = true;
+                            } else if !consumer_stopped && !cancel.load(Ordering::Relaxed) {
+                                out.push(tok_id);
+                                {
+                                    let mut pool = self.slot_pool.lock().unwrap();
+                                    pool.live[slot].n_decoded = out.len();
+                                }
+                                if !on_token(tok_id, None) {
+                                    consumer_stopped = true;
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("YIELDED ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        if f.len() >= 2 {
+                            yielded_pos = f[1].parse::<usize>().ok();
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("DONE ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        if f.len() >= 5 {
+                            let prompt_tokens = f[1].parse::<usize>().unwrap_or(prompt.len());
+                            let prompt_ms = f[2].parse::<f64>().unwrap_or(0.0);
+                            let decode_ms = f[3].parse::<f64>().unwrap_or(0.0);
+                            let finish = f[4].to_string();
+                            let done_reused = if f.len() >= 8 {
+                                f[7].parse::<usize>().unwrap_or(reused)
+                            } else {
+                                reused
+                            };
+                            self.note_reread(
+                                req.prompt_ids.len(),
+                                prompt_tokens,
+                                done_reused,
+                                "BGEN",
+                            );
+                            if first_cache_n.is_none() {
+                                let cn = done_reused.min(prompt_tokens);
+                                first_cache_n = Some(cn);
+                                first_prompt_n = Some(prompt_tokens.saturating_sub(cn));
+                            }
+                            total_prompt_ms += prompt_ms;
+                            total_predicted_ms += decode_ms;
+                            admit_done_finish = Some(finish);
+                        }
+                    } else if let Some(rest) = trimmed.strip_prefix("BADM ") {
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        cont_in_slot = f.get(1).is_some_and(|v| *v == "1");
+                        admit_finish = admit_done_finish.unwrap_or_else(|| "stop".to_string());
+                        break;
+                    } else if let Some(rest) = trimmed.strip_prefix("ERR") {
+                        let msg = rest.trim().to_string();
+                        if msg.starts_with("BGEN:") && refusals < BGEN_REFUSALS_MAX {
+                            refusals += 1;
+                            refused_slot = true;
+                            self.free_slot(slot, Vec::new());
+                            break;
+                        }
+                        self.free_slot(slot, Vec::new());
+                        return Err(EngineError::InvalidRequest(msg));
+                    }
+                }
+
+                if refused_slot {
+                    // Brief pause before retrying another slot.
+                    drop(proc_guard);
+                    std::thread::sleep(Duration::from_millis(10));
+                    proc_guard = acquire_ctl(&cancel)?;
+                    let _ = self.running(&mut proc_guard)?;
+                    continue;
+                }
+
+                if let Some(yp) =
+                    yielded_pos.filter(|_| !cont_in_slot && !cancel.load(Ordering::Relaxed))
+                {
+                    // Cooperative BYIELD: keep slot prefix cached, release ctl lock so shorter waiter goes first,
+                    // then re-acquire ctl lock and resume BGEN into the same slot.
+                    let yq = yp.min(prompt.len());
+                    {
+                        let mut pool = self.slot_pool.lock().unwrap();
+                        pool.held_prefix[slot] = prompt[..yq].to_vec();
+                    }
+                    drop(proc_guard);
+                    std::thread::yield_now();
+                    proc_guard = acquire_ctl(&cancel)?;
+                    let _ = self.running(&mut proc_guard)?;
+                    // Free our reservation briefly and re-pick (will match our own held_prefix).
+                    self.free_slot(slot, prompt[..yq].to_vec());
+                    continue;
+                }
+
+                chosen_slot = slot;
+                break;
+            }
+
+            let slot = chosen_slot;
+            let stdin_arc = proc_guard.as_ref().expect("running").stdin.clone();
+            let slot_rx_arc = proc_guard
+                .as_ref()
+                .expect("running")
+                .stdout
+                .slot_rx(slot)
+                .expect("demuxed stdout in batch mode");
+
+            // Release control-plane lock (`ctl_mu`) NOW so peer requests can admit concurrently!
+            drop(proc_guard);
+
+            if !cont_in_slot {
+                self.free_slot(
+                    slot,
+                    if admit_finish == "nonfinite" {
+                        Vec::new()
+                    } else {
+                        prompt.clone()
+                    },
+                );
+                if admit_finish == "nonfinite" {
+                    return Err(EngineError::NonFinite(
+                        "the engine encountered non-finite logits".to_string(),
+                    ));
+                }
+                return Ok(EngineTimings {
+                    cache_n: first_cache_n.unwrap_or(0),
+                    prompt_n: first_prompt_n.unwrap_or(req.prompt_ids.len()),
+                    prompt_ms: total_prompt_ms,
+                    predicted_n: out.len(),
+                    predicted_ms: total_predicted_ms,
+                    draft_n: total_draft_n,
+                    draft_accepted: total_draft_acc,
+                    vision_ms,
+                    finish_reason: if consumer_stopped && admit_finish == "cancel" {
+                        "stop".to_string()
+                    } else {
+                        admit_finish
+                    },
+                });
+            }
+
+            // ── Slot decoding phase (`BT` .. `BDONE`) without holding `ctl_mu` ────────────────────
+            let mut stop_sent = false;
+            let mut going_solo = false;
+            let gen0 = out.len().saturating_sub(1);
+            if consumer_stopped || hit_eos || cancel.load(Ordering::Relaxed) {
+                send_bstop(&stdin_arc, slot);
+                stop_sent = true;
+            }
+
+            let rx = slot_rx_arc.lock().unwrap();
+            let (slot_finish, slot_ms) = loop {
+                if !stop_sent && cancel.load(Ordering::Relaxed) {
+                    send_bstop(&stdin_arc, slot);
+                    stop_sent = true;
+                }
+                let ev = match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => SlotEvent::Eof,
+                };
+                match ev {
+                    SlotEvent::Token(tok_id) => {
+                        if (self.tok.is_stop_token(tok_id) || req.stop_tokens.contains(&tok_id))
+                            && !req.sampling.ignore_eos
+                        {
+                            hit_eos = true;
+                            if !stop_sent {
+                                send_bstop(&stdin_arc, slot);
+                                stop_sent = true;
+                            }
+                        } else if (!stop_sent || going_solo)
+                            && !consumer_stopped
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            // T21-U50: after the BSTOP that moves this request back to solo GEN (going_solo), the
+                            // slot still emits the tokens of the windows already under way: they are this request's
+                            // tokens and are kept. Dropping them left the slot's history longer than the next leg's
+                            // prompt, so the engine could not resume from the slot and re-read every generated token
+                            // through the prompt path, whose numerics are not the decode path's (greedy flips later).
+                            out.push(tok_id);
+                            {
+                                let mut pool = self.slot_pool.lock().unwrap();
+                                pool.live[slot].n_decoded = out.len();
+                            }
+                            if !on_token(tok_id, None) {
+                                consumer_stopped = true;
+                                if !stop_sent {
+                                    send_bstop(&stdin_arc, slot);
+                                }
+                                stop_sent = true;
+                            } else {
+                                let rem = req.max_new_tokens.saturating_sub(out.len());
+                                if !going_solo
+                                    && self.may_go_solo(rem, solo_again, req.images.is_some())
+                                {
+                                    send_bstop(&stdin_arc, slot);
+                                    going_solo = true;
+                                    stop_sent = true;
+                                }
+                            }
+                        }
+                    }
+                    SlotEvent::Done {
+                        produced: _,
+                        finish,
+                        ms,
+                    } => {
+                        break (finish, ms);
+                    }
+                    SlotEvent::Eof => {
+                        drop(rx);
+                        self.free_slot(slot, Vec::new());
+                        return Err(EngineError::EngineDied(
+                            "the engine process ended unexpectedly".to_string(),
+                        ));
+                    }
+                }
+            };
+            drop(rx);
+
+            total_predicted_ms += slot_ms;
+
+            // Update slot's cached prefix and release it.
+            let held = if slot_finish == "nonfinite" {
+                Vec::new()
+            } else if out.len() > gen0 + 1 {
+                let mut h = prompt.clone();
+                h.extend_from_slice(&out[gen0..out.len() - 1]);
+                h
+            } else {
+                prompt.clone()
+            };
+            self.free_slot(slot, held);
+
+            if slot_finish == "nonfinite" {
+                return Err(EngineError::NonFinite(
+                    "the engine encountered non-finite logits".to_string(),
+                ));
+            }
+
+            left = req.max_new_tokens.saturating_sub(out.len());
+            if going_solo
+                && slot_finish == "cancel"
+                && !cancel.load(Ordering::Relaxed)
+                && !consumer_stopped
+                && !hit_eos
+                && left > 0
+            {
+                // Demote back to solo GEN path with full drafting speed.
+                prompt = req.prompt_ids.clone();
+                prompt.extend_from_slice(&out);
+                solo_again += 1;
+                continue;
+            }
+
+            return Ok(EngineTimings {
+                cache_n: first_cache_n.unwrap_or(0),
+                prompt_n: first_prompt_n.unwrap_or(req.prompt_ids.len()),
+                prompt_ms: total_prompt_ms,
+                predicted_n: out.len(),
+                predicted_ms: total_predicted_ms,
+                draft_n: total_draft_n,
+                draft_accepted: total_draft_acc,
+                vision_ms,
+                finish_reason: if (consumer_stopped || hit_eos) && slot_finish == "cancel" {
+                    "stop".to_string()
+                } else {
+                    slot_finish
+                },
+            });
+        }
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    fn note_reread(&self, orig: usize, prompt_tokens: usize, reused: usize, leg: &str) {
+        let n = generated_reread(orig, prompt_tokens, reused);
+        if n > 0 {
+            let total = self.reread_generated.fetch_add(n, Ordering::Relaxed) + n;
+            eprintln!(
+                "[talus-server] T21-U50 WARNING: continuation leg ({leg}) re-read {n} generated tokens through the prompt path \
+                 (prompt {prompt_tokens}, reused {reused}, request prompt {orig}); total {total}"
+            );
+        }
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    fn free_slot(&self, slot: usize, held: Vec<u32>) {
+        let mut pool = self.slot_pool.lock().unwrap();
+        pool.mark_free(slot, held);
+        self.slot_cv.notify_all();
     }
 
     /// The resend's outcome: if the engine died again, that death costs no entry in the restart window.
@@ -2077,6 +3275,24 @@ impl StdioSubprocessEngine {
 }
 
 impl Engine for StdioSubprocessEngine {
+    #[cfg(feature = "mixed_batch")]
+    fn total_slots(&self) -> usize {
+        self.batch_slots
+    }
+
+    #[cfg(feature = "mixed_batch")]
+    fn slot_states(&self) -> Vec<SlotInfo> {
+        if self.batch_slots >= 2 {
+            self.slot_pool.lock().unwrap().live.clone()
+        } else {
+            vec![SlotInfo {
+                id: 0,
+                is_processing: self.busy.load(Ordering::SeqCst) > 0,
+                ..SlotInfo::default()
+            }]
+        }
+    }
+
     fn max_context(&self) -> usize {
         self.max_context
     }
@@ -2235,6 +3451,10 @@ impl Engine for StdioSubprocessEngine {
         on_token: &mut dyn FnMut(u32, Option<TokenLogprob>) -> bool,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<EngineTimings, EngineError> {
+        #[cfg(feature = "mixed_batch")]
+        if self.batch_slots >= 2 {
+            return self.generate_batched(req, cancel, on_token, on_progress);
+        }
         let mut slot = self.proc.lock().unwrap();
         self.busy.fetch_add(1, Ordering::SeqCst);
         let _busy = BusyGuard(&self.busy);
@@ -2280,7 +3500,10 @@ impl Engine for StdioSubprocessEngine {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| EngineError::EngineDied(format!("SAVE write failed: {e}")))?;
         }
+        #[cfg(not(feature = "mixed_batch"))]
         let (n, bytes, ms) = read_session_reply(&mut handle.stdout, "SAVE", "SAVED")?;
+        #[cfg(feature = "mixed_batch")]
+        let (n, bytes, ms) = read_session_reply_ctl(&mut handle.stdout, "SAVE", "SAVED")?;
         let written = bytes.unwrap_or_else(|| {
             std::fs::metadata(path)
                 .map(|m| m.len() as usize)
@@ -2306,7 +3529,10 @@ impl Engine for StdioSubprocessEngine {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| EngineError::EngineDied(format!("RESTORE write failed: {e}")))?;
         }
+        #[cfg(not(feature = "mixed_batch"))]
         let (n, bytes, ms) = read_session_reply(&mut handle.stdout, "RESTORE", "RESTORED")?;
+        #[cfg(feature = "mixed_batch")]
+        let (n, bytes, ms) = read_session_reply_ctl(&mut handle.stdout, "RESTORE", "RESTORED")?;
         let read_bytes = bytes.unwrap_or_else(|| {
             std::fs::metadata(path)
                 .map(|m| m.len() as usize)
@@ -2327,11 +3553,19 @@ impl Engine for StdioSubprocessEngine {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| EngineError::EngineDied(format!("CLEAR write failed: {e}")))?;
         }
+        #[cfg(not(feature = "mixed_batch"))]
         let mut line = String::new();
+        #[cfg(not(feature = "mixed_batch"))]
         handle
             .stdout
             .read_line(&mut line)
             .map_err(|e| EngineError::EngineDied(format!("CLEAR read failed: {e}")))?;
+        #[cfg(feature = "mixed_batch")]
+        let line = handle
+            .stdout
+            .read_ctl_line()
+            .map_err(|e| EngineError::EngineDied(format!("CLEAR read failed: {e}")))?
+            .unwrap_or_default();
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("CLEARED") {
             Ok(rest.trim().parse::<usize>().unwrap_or(0))
@@ -2341,9 +3575,58 @@ impl Engine for StdioSubprocessEngine {
     }
 }
 
+/// The message for `/slots/N?action=save|restore` on a model whose engine has no session save (HTTP 501).
+pub const SLOT_UNSUPPORTED: &str = "slot save and restore are not supported for this model";
+
+/// Same as [`read_session_reply`] but reads control lines through [`StdoutChannel`].
+#[cfg(feature = "mixed_batch")]
+fn read_session_reply_ctl(
+    ch: &mut StdoutChannel,
+    cmd: &str,
+    ok: &str,
+) -> Result<(usize, Option<usize>, Option<f64>), EngineError> {
+    loop {
+        let Some(line) = ch.read_ctl_line()? else {
+            return Err(EngineError::EngineDied(format!(
+                "engine exited during {cmd}"
+            )));
+        };
+        let trimmed = line.trim();
+        let word = trimmed.split_whitespace().next().unwrap_or("");
+        if word.is_empty() || word == "SESSION" || word == "SWAIT" {
+            continue;
+        }
+        let rest = trimmed[word.len()..].trim();
+        if word == ok {
+            let mut f = rest.split_whitespace();
+            let n = f.next().and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+            let bytes = f.next().and_then(|x| x.parse::<usize>().ok());
+            let ms = f.next().and_then(|x| x.parse::<f64>().ok());
+            return Ok((n, bytes, ms));
+        }
+        if word == "ERR" {
+            if rest.starts_with("expected: GEN") {
+                return Err(EngineError::Unsupported(SLOT_UNSUPPORTED.to_string()));
+            }
+            return Err(EngineError::InvalidRequest(rest.to_string()));
+        }
+        if word == "SERR" {
+            let mut f = rest.splitn(3, ' ');
+            let kind = f.next().unwrap_or("io");
+            let _ = f.next();
+            let why = f.next().unwrap_or("").trim();
+            return Err(EngineError::InvalidRequest(format!("{kind}: {why}")));
+        }
+        return Err(EngineError::EngineDied(format!(
+            "unexpected {cmd} reply: {trimmed}"
+        )));
+    }
+}
+
 /// Read the engine's reply to `SAVE` / `RESTORE` (`ok` = `SAVED` / `RESTORED`, followed by the token count and
 /// optionally the bytes and milliseconds). Engines with a session manager (Laguna, Flash-Next) print progress lines
 /// first (`SESSION done total`, `SWAIT ...`) and answer failures with `SERR kind 0 why`; others answer `ERR why`.
+#[cfg(any(test, not(feature = "mixed_batch")))]
 fn read_session_reply<R: BufRead>(
     r: &mut R,
     cmd: &str,
@@ -2374,6 +3657,11 @@ fn read_session_reply<R: BufRead>(
             return Ok((n, bytes, ms));
         }
         if word == "ERR" {
+            // an engine without a session manager does not know SAVE / RESTORE and answers with its GEN usage line:
+            // say what that means instead of passing the protocol text on
+            if rest.starts_with("expected: GEN") {
+                return Err(EngineError::Unsupported(SLOT_UNSUPPORTED.to_string()));
+            }
             return Err(EngineError::InvalidRequest(rest.to_string()));
         }
         if word == "SERR" {
@@ -2546,6 +3834,20 @@ mod session_reply_tests {
             Err(EngineError::InvalidRequest(m)) => assert_eq!(m, "no such file"),
             other => panic!("{other:?}"),
         }
+        // an engine that does not know the command answers with its GEN usage line (three spellings in the engines)
+        for usage in [
+            "ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n",
+            "ERR expected: GEN <max_new> <id,id,...>\n",
+            "ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n",
+        ] {
+            for (cmd, ok) in [("SAVE", "SAVED"), ("RESTORE", "RESTORED")] {
+                let mut r = Cursor::new(usage);
+                match read_session_reply(&mut r, cmd, ok) {
+                    Err(EngineError::Unsupported(m)) => assert_eq!(m, super::SLOT_UNSUPPORTED),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -2560,5 +3862,42 @@ mod session_reply_tests {
             read_session_reply(&mut r, "SAVE", "SAVED"),
             Err(EngineError::EngineDied(_))
         ));
+    }
+}
+
+#[cfg(all(test, feature = "mixed_batch"))]
+mod t21_u50_solo_route {
+    use super::*;
+
+    fn req(temperature: f64, seed: Option<i64>) -> GenerateRequest {
+        let mut r = GenerateRequest {
+            prompt_ids: vec![1, 2, 3],
+            images: None,
+            max_new_tokens: 8,
+            sampling: SamplingParams::default(),
+            stop_tokens: Vec::new(),
+            stop_strings: Vec::new(),
+        };
+        r.sampling.temperature = temperature;
+        r.sampling.seed = seed;
+        r
+    }
+
+    #[test]
+    fn continuation_reread_counts_generated_tokens_only() {
+        assert_eq!(generated_reread(56, 56, 0), 0); // first leg: the prompt itself
+        assert_eq!(generated_reread(56, 74, 73), 0); // promotion: only the last emitted token is read
+        assert_eq!(generated_reread(55, 322, 0), 266); // slot not reused, everything re-read
+        assert_eq!(generated_reread(2369, 2838, 2368), 468); // jobF: resumed at the prompt checkpoint
+        assert_eq!(generated_reread(57, 300, 10), 242); // reuse inside the prompt counts from the prompt end
+    }
+
+    #[test]
+    fn seeded_sampled_requests_take_the_solo_path() {
+        assert!(StdioSubprocessEngine::needs_solo_path(&req(1.0, Some(1))));
+        assert!(StdioSubprocessEngine::needs_solo_path(&req(0.7, Some(0))));
+        assert!(!StdioSubprocessEngine::needs_solo_path(&req(1.0, None)));
+        assert!(!StdioSubprocessEngine::needs_solo_path(&req(1.0, Some(-1))));
+        assert!(!StdioSubprocessEngine::needs_solo_path(&req(0.0, Some(3))));
     }
 }

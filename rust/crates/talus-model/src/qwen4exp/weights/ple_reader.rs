@@ -24,11 +24,14 @@ use std::time::{Duration, Instant};
 
 use super::sys::*;
 
+#[cfg(not(feature = "qwen4_35b"))]
 pub const PLE_HEAD_DIM: usize = 160;
+#[cfg(feature = "qwen4_35b")]
+pub const PLE_HEAD_DIM: usize = 128;   // Qwen4-35B-A3B: [128, 160003584]
 pub const PLE_N_HEADS: usize = 16;
 pub const NG_N_EMBD: usize = PLE_HEAD_DIM * PLE_N_HEADS;
-pub const PLE_ROW_BYTES: u32 = 90;
-pub const PLE_ROW_BYTES_MAX: usize = 320;
+pub const PLE_ROW_BYTES: u32 = (PLE_HEAD_DIM as u32 / 32) * 18;   // an IQ4_NL row (FN 90, Qwen4-35B 72)
+pub const PLE_ROW_BYTES_MAX: usize = PLE_HEAD_DIM * 2;              // a BF16 row (FN 320, Qwen4-35B 256)
 const PAGE: u64 = 4096;
 
 /// `strata::platform::now_us`: a steady clock in microseconds.

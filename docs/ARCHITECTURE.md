@@ -197,6 +197,22 @@ Request limits (from v0.1.5, with the large-body budget changed in v0.1.6):
 Streaming uses server-sent events. Auth is `Authorization: Bearer` or `x-api-key`, with the key from
 `TALUS_API_KEY` (or `STRATA_API_KEY`) or `--api-key`; see [SECURITY.md](../SECURITY.md).
 
+### Reproducibility
+
+On a running server, the same request can give slightly different text depending on what came before it. Talus reuses
+the work of earlier requests: the prompt cache, regenerating or editing a turn, mixed batching, and the drafter all
+change where a prompt is split into pieces. Splitting changes the order of floating-point additions, which can flip a
+token when two candidates are nearly tied. This happens with greedy decoding as well as with a fixed seed. The answers
+are equally accurate either way; they are not bit-for-bit identical. A fresh server fed the same requests in the same
+order, one at a time, repeats its output exactly.
+
+### Control tags in messages (Qwen4-35B-A3B)
+
+Qwen4-35B-A3B: control tags such as `<tool_call>` written in a SYSTEM message are honoured (encoded as the model's
+special tokens, as llama.cpp does); in user, assistant or tool content they are treated as plain text. The system message
+is treated as trusted: if your application puts untrusted text into it, escape or strip control tags first. Prefer
+passing tools via the `tools` field.
+
 Strata's Python server (`serve/server.py --engine strata`) speaks the same protocol and reads the same config, so it
 can drive `talus-cli` too.
 

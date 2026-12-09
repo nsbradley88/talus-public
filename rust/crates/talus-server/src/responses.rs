@@ -1,7 +1,7 @@
 //! Stateless OpenAI Responses API (`/v1/responses`) matching `serve/responses.py`.
 
 use crate::frontend::{
-    clean_tools, text_of_content, tool_choice_of, Event, EventKind, TemplateKwargs,
+    clean_tools, text_of_content, tool_choice_of, EffortDialect, Event, EventKind, TemplateKwargs,
 };
 use crate::json::{
     base64_std_encode, base64_url_decode, next_hex_id, unix_timestamp_secs, JsonValue,
@@ -626,6 +626,7 @@ pub fn request_tools(req: &JsonValue) -> Result<RequestToolsResult, ResponsesErr
 pub fn template_kwargs(
     req: &JsonValue,
     default_effort: Option<&str>,
+    dialect: EffortDialect,
 ) -> Result<TemplateKwargs, ResponsesError> {
     let mut kw = TemplateKwargs {
         enable_thinking: None,
@@ -643,6 +644,23 @@ pub fn template_kwargs(
                 ));
             }
             if let Some(eff) = r.get_str("effort") {
+                if dialect == EffortDialect::Qwen4 {
+                    match crate::frontend::qwen4_effort(eff) {
+                        Ok(None) => {
+                            kw.enable_thinking = Some(false);
+                            kw.reasoning_effort = None;
+                        }
+                        Ok(e) => kw.reasoning_effort = e,
+                        Err(e) => {
+                            return Err(ResponsesError::invalid(
+                                format!("reasoning.effort: {e}"),
+                                Some("reasoning.effort"),
+                                None,
+                            ));
+                        }
+                    }
+                    return Ok(kw);
+                }
                 match eff {
                     "none" | "minimal" | "off" | "disabled" => {
                         kw.enable_thinking = Some(false);
@@ -657,6 +675,26 @@ pub fn template_kwargs(
                             None,
                         ));
                     }
+                }
+            }
+        }
+    }
+    if dialect == EffortDialect::Qwen4 {
+        // No client effort: the server's configured default goes through the same mapping, so a configured value the
+        // template does not take is mapped (medium, max) or refused here, never raised inside the template.
+        if let Some(d) = default_effort {
+            match crate::frontend::qwen4_effort(d) {
+                Ok(None) => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                Ok(e) => kw.reasoning_effort = e,
+                Err(e) => {
+                    return Err(ResponsesError::invalid(
+                        format!("server reasoning_effort setting: {e}"),
+                        None,
+                        None,
+                    ));
                 }
             }
         }

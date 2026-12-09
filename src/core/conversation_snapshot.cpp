@@ -226,6 +226,46 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     return false;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+bool conversation_kv_copy_d2d(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                              int64_t upto, bool index, void* stream, std::string& error) {
+    if (from.kv_mode != 0 || to.kv_mode != 0) {
+        ConversationKv img;
+        if (!conversation_kv_save(img, from, g, upto, index, error)) return false;
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            error = "conversation kv d2d fallback: device sync failed";
+            return false;
+        }
+        return conversation_kv_restore(img, to, g, upto, index, error);
+    }
+    Layout lf{}, lt{};
+    if (!layout(from, g, upto, index, lf, error) || !valid(from, lf, upto, error)) return false;
+    if (!layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
+    if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
+        lf.pooled_rows != lt.pooled_rows) {
+        error = "conversation kv d2d: incompatible K/V layouts";
+        return false;
+    }
+    const auto src = pools(from, true);
+    const auto dst = pools(to, true);
+    const std::array<size_t, 5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!sizes[i]) continue;
+        if (!src[i] || !dst[i]) {
+            error = "conversation kv d2d: missing device pool buffer";
+            return false;
+        }
+        const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], sizes[i], cudaMemcpyDeviceToDevice, s);
+        if (e != cudaSuccess) {
+            error = std::string("conversation kv d2d copy: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif  // T21-U50
 bool conversation_kv_part_sizes(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
                                 std::array<uint64_t, 5>& sizes, std::string& error) {
     Layout l{};

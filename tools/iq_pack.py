@@ -193,8 +193,8 @@ def check_split(files) -> None:
                 (total is not None and md.get("split.tensors.count") != total):
             raise ValueError(f"{g.path.name} does not declare itself shard {i + 1} of {n} of this model "
                              "(split.count / split.no / split.tensors.count)")
-    if total is not None and sum(len(g.tensors) for g in files) != total:
-        raise ValueError(f"the {n} shards hold {sum(len(g.tensors) for g in files)} tensors, but "
+    if total is not None and sum(g.raw_tensor_count for g in files) != total:
+        raise ValueError(f"the {n} shards hold {sum(g.raw_tensor_count for g in files)} tensors, but "
                          f"split.tensors.count is {total}")
 
 
@@ -272,13 +272,24 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+def trunk_layers(model: Model):
+    """block_count - nextn_predict_layers when the file carries MTP blocks after its trunk, else None."""
+    md = model.files[0].metadata
+    arch = md.get("general.architecture", "")
+    n_mtp = int(md.get("%s.nextn_predict_layers" % arch, 0) or 0)
+    return int(md["%s.block_count" % arch]) - n_mtp if n_mtp > 0 else None
+
+
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     todo, problems = [], []
+    trunk = trunk_layers(model)
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
+        if trunk is not None and re.match(r"blk\.(\d+)\.", name) and int(name.split(".")[1]) >= trunk:
+            continue   # an in-file MTP block (Qwen4-35B-A3B blk.40): tools/mtp_rt_gguf.py makes its runtime files
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
@@ -437,6 +448,9 @@ def expert_layout(model: Model, src: pathlib.Path):
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    # an in-file MTP block (Qwen4-35B-A3B blk.40, nextn_predict_layers) is not trunk: its experts are not packed here
+    md0 = model.files[0].metadata
+    n_layers -= int(md0.get("%s.nextn_predict_layers" % md0.get("general.architecture", ""), 0) or 0)
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

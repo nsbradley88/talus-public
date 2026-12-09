@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+qwen4_35b = ["talus-model/qwen4_35b", "talus-gguf/qwen4_35b", "talus-text/qwen4_35b", "talus-spec/qwen4_35b"]
+
 [dependencies]
 talus-core-api = { workspace = true }
 hip-sys = { workspace = true }
@@ -19,6 +22,7 @@ talus-state = { workspace = true }
 talus-cluster = { workspace = true }
 talus-sched = { workspace = true }
 talus-text = { workspace = true }
+talus-vision = { workspace = true, features = ["hip"] }
 talus-server = { workspace = true }
 oracle = { workspace = true }
 

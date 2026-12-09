@@ -1,7 +1,7 @@
 # Results
 
-This page is generated from the recorded release runs of Talus v0.1.9. The speed tables come from one
-session on the desktop machine below, in which the v0.1.9 release candidate and v0.1.8 ran
+This page is generated from the recorded release runs of Talus v2.0.0. The speed tables come from one
+session on the desktop machine below, in which the 2.0 release build and the published v0.1.9 ran
 interleaved; the quality gates come mostly from the laptop. The quant-vs-BF16 table was measured with v0.1.2, the
 desktop comparison with other engines with v0.1.3, and the laptop comparison with the v0.1.0 builds; each says so. A model
 whose release run has not passed every gate shows "pending", and so does a figure that was not measured.
@@ -9,22 +9,26 @@ How each cell and gate is measured: [METHODOLOGY.md](METHODOLOGY.md).
 
 | Release | |
 |---|---|
-| Talus | the v0.1.9 release candidate 1 tarball (rc1), served by its own `talus-server` with the run configs `talus setup` writes. The published v0.1.9 tarball is the same engine source built from this repository (it differs in the speed table `talus setup` shows, in documentation, and in source comments, test fixtures and example paths cleaned of internal names); it gives identical greedy output on all five models. |
-| Speed runs | 2026-11-12 to 2026-11-13, on the desktop (GMKtec EVO-X2: Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GB, about 120 W sustained, BIOS set to its highest sustained power mode; all 16 CPU cores online) |
-| Comparison build | v0.1.8: the tarball of its last release candidate, from which the published v0.1.8 was cut (same engine source, GPU kernels byte-identical), in the same session on the same desktop, alternating: the v0.1.9 candidate, v0.1.8, the candidate, v0.1.8 (each = the mean of its two runs). Before each run every weight file was read in full and checked against its pinned SHA-256 |
-| Quality gates | 2026-11-12 to 2026-11-13, mostly on the laptop (HP ZBook Ultra G1a: Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GB, 70 W firmware ceiling), on the v0.1.9 release candidate 1; "Quality gates" below says which machine each gate ran on |
+| Talus | the 2.0 release build, as a release tarball served by its own `talus-server` with the run configs `talus setup` writes: for these five models, its kernel library and model code are those of the published v2.0.0 tarball, and its greedy text output is identical to the published tarball's on all five. The published tarball is built from this repository (it differs in documentation and in source comments, test fixtures and example paths cleaned of internal names). |
+| Speed runs | 2026-12-06, on the desktop (Framework Desktop: Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GB, about 125 to 148 W sustained, ACPI platform profile `performance`; all 16 CPU cores online; see below) |
+| Comparison build | the published v0.1.9 tarball, in the same session on the same desktop, alternating: 2.0, v0.1.9, 2.0, v0.1.9 (each = the mean of its two runs). Before each run every weight file was read in full and checked against its pinned SHA-256 |
+| Quality gates | 2026-11-12 to 2026-11-13, mostly on the laptop (HP ZBook Ultra G1a: Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), 128 GB, 70 W firmware ceiling), on the v0.1.9 release candidate 1 (carried to 2.0, see "Quality gates"); "Quality gates" below says which machine each gate ran on |
 | ROCm SDK | 10.2.0a20261014 |
 
 The two machines have the same chip and memory but different power limits, so a figure from one is not comparable with
 a figure from the other. Every table below names its machine and build.
 
+The 2.0 tables ran on a different desktop from the v0.1.9 and earlier tables: a Framework Desktop (same chip and memory,
+higher sustained power) instead of the GMKtec EVO-X2. Compare the two columns of the same session, not these figures
+with older releases'.
+
 | Model | Release run |
 |---|---|
-| Qwen3.8-27B | v019sp-qwen27b-t1 (2026-11-12) |
-| Qwen3.8-Flash-Next | v019sp-flashnext-t1 (2026-11-12) |
-| GLM-5.3-Flash | v019sp-glm-t1 (2026-11-13) |
-| MiMo-V2.6-Flash | v019sp-mimo-t1 (2026-11-13) |
-| Laguna-S-2.1 | v019sp-laguna-t1 (2026-11-13) |
+| Qwen3.8-27B | v20h3-qwen27b-t1 (2026-12-06) |
+| Qwen3.8-Flash-Next | v20h3-flashnext-t1 (2026-12-06) |
+| GLM-5.3-Flash | v20h3-glm-t1 (2026-12-06) |
+| MiMo-V2.6-Flash | v20h3-mimo-t1 (2026-12-06) |
+| Laguna-S-2.1 | v20h3-laguna-t1 (2026-12-06) |
 
 Read the tables with these points in mind:
 
@@ -35,19 +39,19 @@ Read the tables with these points in mind:
 - Each model runs its shipped default configuration (see [MODELS.md](MODELS.md)), in both builds.
 - Older release-to-release tables (v0.1.2 to v0.1.3 and earlier) are in those releases' RESULTS; they were not re-measured.
 
-## What changed from v0.1.8 (desktop)
+## What changed from v0.1.9 (desktop)
 
-Change of each cell from v0.1.8 to the v0.1.9 release candidate, same desktop, same session,
+Change of each cell from the published v0.1.9 to 2.0, same desktop, same session,
 computed from the tables below. Speeds: positive is faster. `TTFT c` (the warm 32K follow-up's time to first token):
 positive is slower.
 
 | Model | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT c |
 |---|---|---|---|---|---|---|---|---|
-| Qwen3.8-27B | 0.0 % | 0.0 % | 0.0 % | −0.5 % | +1.3 % | 0.0 % | 0.0 % | −1.3 % |
-| Qwen3.8-Flash-Next | −1.0 % | 0.0 % | −0.4 % | +0.1 % | +0.1 % | −0.2 % | 0.0 % | +1.5 % |
-| GLM-5.3-Flash | +1.5 % | −0.3 % | −0.3 % | +0.3 % | +0.3 % | −0.3 % | 0.0 % | 0.0 % |
-| MiMo-V2.6-Flash | +0.2 % | 0.0 % | 0.0 % | 0.0 % | 0.0 % | 0.0 % | 0.0 % | −0.4 % |
-| Laguna-S-2.1 | −0.9 % | 0.0 % | −0.1 % | +0.4 % | +2.8 % | −0.1 % | −0.3 % | −2.6 % |
+| Qwen3.8-27B | −0.4 % | 0.0 % | +0.2 % | 0.0 % | +0.2 % | −0.2 % | +0.3 % | 0.0 % |
+| Qwen3.8-Flash-Next | +0.2 % | +0.1 % | −0.2 % | −0.1 % | −0.1 % | 0.0 % | +0.2 % | +0.5 % |
+| GLM-5.3-Flash | −0.6 % | −0.3 % | 0.0 % | +0.5 % | +0.5 % | 0.0 % | 0.0 % | −2.1 % |
+| MiMo-V2.6-Flash | −1.0 % | 0.0 % | −0.2 % | +0.3 % | +0.6 % | 0.0 % | +0.2 % | −0.7 % |
+| Laguna-S-2.1 | −0.7 % | 0.0 % | 0.0 % | −0.3 % | +0.4 % | 0.0 % | +0.3 % | −0.2 % |
 
 Every change is inside its noise band.
 
@@ -61,8 +65,8 @@ column).
 
 | Build | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT a / b / c | MemAvailable min |
 |---|---|---|---|---|---|---|---|---|---|
-| Talus v0.1.9 (release candidate 1), shipped, 256K context | 51.2 | 66.2 | 133.2 | 598 | 554 | 50.2 | 38.6 | 3.58 s / 57.75 s / 1.56 s | 31 GiB |
-| Talus v0.1.8 (same session), 256K context | 51.2 | 66.2 | 133.2 | 601 | 547 | 50.2 | 38.6 | 3.59 s / 58.54 s / 1.58 s | 31 GiB |
+| Talus 2.0, shipped, 256K context | 51.6 | 67.0 | 135.4 | 594 | 551 | 50.5 | 38.8 | 3.45 s / 57.54 s / 1.56 s | 32 GiB |
+| Talus v0.1.9 (same session), 256K context | 51.8 | 67.0 | 135.1 | 594 | 550 | 50.6 | 38.7 | 3.48 s / 57.48 s / 1.56 s | 32 GiB |
 
 ### Qwen3.8-Flash-Next
 
@@ -70,8 +74,8 @@ Speeds in tokens per second. The depth prompts are about 1.8K and 30K tokens (Fl
 
 | Build | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT a / b / c | MemAvailable min |
 |---|---|---|---|---|---|---|---|---|---|
-| Talus v0.1.9 (release candidate 1) | 62.4 | 73.6 | 162.2 | 1,323 | 1,738 | 66.5 | 65.5 | 1.43 s / 16.40 s / 658 ms | 42 GiB |
-| Talus v0.1.8 (same session) | 63.0 | 73.6 | 162.9 | 1,322 | 1,736 | 66.6 | 65.5 | 1.43 s / 16.44 s / 648 ms | 42 GiB |
+| Talus 2.0 | 64.0 | 74.0 | 165.8 | 1,336 | 1,768 | 66.9 | 65.9 | 1.40 s / 16.08 s / 631 ms | 44 GiB |
+| Talus v0.1.9 (same session) | 63.9 | 73.9 | 166.1 | 1,337 | 1,769 | 66.9 | 65.8 | 1.40 s / 16.05 s / 628 ms | 44 GiB |
 
 ### GLM-5.3-Flash
 
@@ -79,8 +83,8 @@ Speeds in tokens per second.
 
 | Build | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT a / b / c | MemAvailable min |
 |---|---|---|---|---|---|---|---|---|---|
-| Talus v0.1.9 (release candidate 1) | 33.4 | 34.8 | 35.5 | 577 | 584 | 33.9 | 35.0 | 3.45 s / 54.97 s / 1.85 s | 8 GiB |
-| Talus v0.1.8 (same session) | 32.9 | 34.9 | 35.6 | 575 | 582 | 34.0 | 35.0 | 3.44 s / 55.17 s / 1.85 s | 8 GiB |
+| Talus 2.0 | 33.3 | 34.8 | 35.7 | 570 | 577 | 34.0 | 35.1 | 3.40 s / 54.41 s / 1.86 s | 9 GiB |
+| Talus v0.1.9 (same session) | 33.5 | 34.9 | 35.7 | 567 | 574 | 34.0 | 35.1 | 3.48 s / 55.55 s / 1.90 s | 9 GiB |
 
 ### MiMo-V2.6-Flash
 
@@ -88,8 +92,8 @@ Speeds in tokens per second.
 
 | Build | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT a / b / c | MemAvailable min |
 |---|---|---|---|---|---|---|---|---|---|
-| Talus v0.1.9 (release candidate 1) | 40.8 | 49.8 | 65.1 | 736 | 662 | 46.0 | 42.8 | 2.69 s / 48.36 s / 986 ms | 15 GiB |
-| Talus v0.1.8 (same session) | 40.7 | 49.8 | 65.1 | 736 | 662 | 46.0 | 42.8 | 2.69 s / 48.35 s / 990 ms | 15 GiB |
+| Talus 2.0 | 41.0 | 50.3 | 65.8 | 727 | 659 | 46.2 | 43.0 | 2.67 s / 47.57 s / 979 ms | 16 GiB |
+| Talus v0.1.9 (same session) | 41.4 | 50.3 | 65.9 | 725 | 655 | 46.2 | 42.9 | 2.68 s / 47.39 s / 986 ms | 16 GiB |
 
 ### Laguna-S-2.1
 
@@ -97,12 +101,12 @@ Speeds in tokens per second. Both rows use the DFlash drafter (on by default fro
 
 | Build | chat | code | edit | pp2k | pp32k | tg2k | tg32k | TTFT a / b / c | MemAvailable min |
 |---|---|---|---|---|---|---|---|---|---|
-| Talus v0.1.9 (release candidate 1) | 43.6 | 54.6 | 123.8 | 1,160 | 1,034 | 68.0 | 36.8 | 1.72 s / 30.97 s / 633 ms | 36 GiB |
-| Talus v0.1.8 (same session) | 44.0 | 54.6 | 123.9 | 1,155 | 1,006 | 68.1 | 36.9 | 1.73 s / 31.83 s / 650 ms | 36 GiB |
+| Talus 2.0 | 44.0 | 55.1 | 125.7 | 1,160 | 1,041 | 68.6 | 37.2 | 1.72 s / 30.42 s / 619 ms | 38 GiB |
+| Talus v0.1.9 (same session) | 44.3 | 55.1 | 125.7 | 1,164 | 1,037 | 68.6 | 37.1 | 1.72 s / 30.41 s / 620 ms | 38 GiB |
 
 ## Quality gates (laptop, soaks on both machines)
 
-Every gate ran on release candidate 1, the build this release was cut from. MiMo-V2.6-Flash: logit-row, row-parity and drafts gates ran on candidate 1; its needle, agentic and soak results are v0.1.6's. Laguna-S-2.1: logit-row, row-parity, drafts and soak ran on candidate 1 (its prompt attention is new in this release); its needle and agentic results are v0.1.6's. Needle and the agentic smoke test ran on the laptop through the shipped `talus-server`,
+These results carry over from earlier releases: the logit-row, row-parity and drafts gates of all five models, and the needle, agentic and soak results of Qwen3.8-27B, Qwen3.8-Flash-Next and GLM-5.3-Flash, ran on the v0.1.9 release candidate; Laguna-S-2.1's soak ran on that candidate too, its needle and agentic results are 2.0's own (the release build); MiMo-V2.6-Flash's needle, agentic and soak results are 2.0's own, measured on the 2.0 rc1 tarball, whose default kernel library is byte-identical to the release build's and whose MiMo output is token-identical to it. 2.0's greedy text output matches v0.1.9 through talus-server on all five models (15 of 15 outputs; Flash-Next ran that check without its drafters). The logit gates run on a fixed evaluation plan with the prompt cache off; needle, agentic and soak go through talus-server with the shipped configuration. Vision and DeepSeek V4.1 Flash had gates of their own. Needle and the agentic smoke test ran on the laptop through the shipped `talus-server`,
 the logit-row, row-parity and drafts gates on the laptop with the release binaries, and each 45-minute soak on the
 machine named in its cell.
 Needle: five codenames spread through one prompt, three seeds.

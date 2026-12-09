@@ -43,8 +43,14 @@ def main():
     abi = re.search(r"#define\s+TALUS_KERNELS_ABI_VERSION\s+(\d+)", hdr)
     files, glibc_floor, rocm_needed = {}, (0, 0), set()
     tables = {}
-    for name in sorted(os.listdir(os.path.join(st, "bin"))):
-        p = os.path.join(st, "bin", name)
+    # bin/ and (2.0) bin/qwen4/, the Qwen4-35B-A3B geometry build; each <dir>/hip holds hipBLASLt tuning tables
+    entries = [f"bin/{n}" for n in sorted(os.listdir(os.path.join(st, "bin")))]
+    while entries:
+        rel = entries.pop(0); name = rel[4:]
+        p = os.path.join(st, rel)
+        if os.path.isdir(p) and os.path.basename(p) != "hip":
+            entries = [f"{rel}/{n}" for n in sorted(os.listdir(p))] + entries
+            continue
         if os.path.isdir(p):  # bin/hip: the hipBLASLt prefill tuning tables (talus#50), data not ELF
             for t in sorted(os.listdir(p)):
                 tables[f"bin/{name}/{t}"] = {"sha256": sha256(os.path.join(p, t)), "size": os.path.getsize(os.path.join(p, t))}
@@ -87,6 +93,11 @@ def main():
                        for d in ("data", "tools") if os.path.isdir(os.path.join(st, d))
                        for n in sorted(os.listdir(os.path.join(st, d)))},
     }
+    if os.path.isdir(os.path.join(st, "bin", "qwen4")):   # 2.0: only in tarballs that carry the second geometry
+        m["runtime"]["geometries"] = {
+            "bin/": "flashnext (Qwen3.8-Flash-Next geometry; every other model's engine is shape-independent)",
+            "bin/qwen4/": "qwen4_35b (Qwen4-35B-A3B: its own talus-cli + libtalus_kernels.so + hip/ tables; "
+                          "the run config's exe points here)"}
     json.dump(m, sys.stdout, indent=2, sort_keys=True)
     sys.stdout.write("\n")
 

@@ -88,6 +88,19 @@ option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
+# The qwen4exp kernels' compiled shape (include/strata/core/geometry.hpp): flashnext (default, Qwen3.8-Flash-Next) or
+# qwen4_35b (Qwen4-35B-A3B, ).  One shape per build; the other model is refused at load.
+set(STRATA_GEOMETRY "flashnext" CACHE STRING "qwen4exp compiled geometry: flashnext | qwen4_35b")
+if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+  add_compile_definitions(STRATA_GEOMETRY_QWEN4_35B=1)
+elseif(NOT STRATA_GEOMETRY STREQUAL "flashnext")
+  message(FATAL_ERROR "STRATA_GEOMETRY must be flashnext or qwen4_35b, not ${STRATA_GEOMETRY}")
+endif()
+# the Qwen4 prompt tile attention is compiled only for its geometry (the flashnext build keeps the 2.0 source list)
+set(STRATA_Q4P_TILE_SRC "")
+if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+  set(STRATA_Q4P_TILE_SRC src/kernels/cuda/q4p_qsa_tile_attn.cu)
+endif()
 option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
 if(STRATA_PREFILL_MMQ AND NOT STRATA_ENABLE_HIP)
   message(FATAL_ERROR "STRATA_PREFILL_MMQ requires STRATA_ENABLE_HIP=ON")
@@ -396,6 +409,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
                           src/kernels/cuda/fnp_qsa_tile_attn.cu
+                          ${STRATA_Q4P_TILE_SRC}
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
@@ -934,6 +948,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(router_chain_bench src/kernels/router_chain_bench.cpp)
   target_include_directories(router_chain_bench PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_chain_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+    add_executable(qfuse_check src/kernels/qfuse_check.cpp)   # q4-vfuse: STRATA_MTP_QFUSE producers vs separate launches
+    target_include_directories(qfuse_check PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qfuse_check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_executable(hc_bench src/kernels/hc_bench.cpp)   # q4-vfuse: isolated HC read cost (Q8_0, 2048 x 4 x 256)
+    target_include_directories(hc_bench PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hc_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
+  if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+    add_executable(vfuse2_check src/kernels/vfuse2_check.cpp)   # q4-vfuse2: verify-window fusions vs separate launches
+    target_include_directories(vfuse2_check PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(vfuse2_check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
   add_executable(gr_parity src/kernels/gr_parity.cpp)
   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1142,6 +1169,36 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+    # merge12 P1: the dense prompt attention against the tile kernel, byte for byte on the identity-selection rows, and their time
+    add_executable(q4p_dense_attn_test tests/cuda/q4p_dense_attn_test.cpp src/program/qwen4exp_r2v.cpp)
+    target_include_directories(q4p_dense_attn_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(q4p_dense_attn_test PRIVATE strata_prefill strata_mmq ggml-base strata_kernels ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+    # merge12 P2: the router on the narrow WMMA kernel against hipBLASLt, both vs a double reference; routed top-8 agreement; time
+    add_executable(prefill_router_test tests/cuda/prefill_router_test.cpp src/program/qwen4exp_r2v.cpp)
+    target_include_directories(prefill_router_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_router_test PRIVATE strata_prefill strata_mmq ggml-base strata_kernels ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+    # merge12 P3b: the attention k / v projections (Q8_0 decoded in the kernel) against dequant + pfg, both vs a double reference; time
+    add_executable(prefill_kvq8_test tests/cuda/prefill_kvq8_test.cpp src/program/qwen4exp_r2v.cpp)
+    target_include_directories(prefill_kvq8_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(prefill_kvq8_test PRIVATE strata_prefill strata_mmq ggml-base strata_kernels ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+    # pf3500 exact L2': gr_upmix_v2 vs gr_upmix, and the fused moe_write_norm_rs vs moe_combine + gr_write_norm_rs, every byte
+    add_executable(hc_exact_test tests/cuda/hc_exact_test.cpp src/program/qwen4exp_r2v.cpp)
+    target_include_directories(hc_exact_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(hc_exact_test PRIVATE strata_prefill strata_mmq ggml-base strata_kernels ${_strata_gpu_runtime_target} ${CMAKE_DL_LIBS})
+    # pf3500 (c): the PLE projection 16 / 32 rows a launch vs the shipped 8-row tiling, every byte; and their time
+    add_executable(ple_wide_exact_test tests/cuda/ple_wide_exact_test.cpp)
+    target_include_directories(ple_wide_exact_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(ple_wide_exact_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # q4-prefill L1b (c): a chunk's PLE rows by one reader vs split over N readers (Prefill's arithmetic), every byte
+    add_executable(q4ple_split_test tests/cuda/q4ple_split_test.cpp)
+    target_include_directories(q4ple_split_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(q4ple_split_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # q4-prefill L1b (c): the first-chunk PLE gather (gather_batch, direct I/O) per in-flight depth / readers, on fresh rows
+    add_executable(ple_batch_probe tests/cuda/ple_batch_probe.cpp)
+    target_include_directories(ple_batch_probe PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(ple_batch_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
 
   # ---- P2.S5: the GraphRegistry --------------------------------------------------
   # A .cu because the test needs real kernels to capture; it links `strata_core` and not `strata_kernels`,
@@ -1188,6 +1245,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(arch_defaults_test src/core/arch_defaults_test.cpp src/core/arch_defaults.cpp)
   target_include_directories(arch_defaults_test PRIVATE include)
   add_test(NAME arch_defaults_test COMMAND arch_defaults_test)
+  if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+    # q4-prefill: the Qwen4 served cut plan (message_boundary.hpp qwen4_finalize_cuts), host only; the case-file mode is
+    # the cross-language check with the Rust planner (state.rs q4_cuts_file)
+    add_executable(q4_cuts_test src/program/q4_cuts_test.cpp)
+    target_include_directories(q4_cuts_test PRIVATE include)
+    add_test(NAME q4_cuts_test COMMAND q4_cuts_test)
+  endif()
 endif()
 if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   # coupled draft sampling's counter and penalty-ring arithmetic (header-only, CPU)
@@ -1407,7 +1471,8 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME q8k_quant_parity COMMAND q8k_quant_parity)
     add_test(NAME q8k_quant_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:q8k_quant_parity>)
   endif()
-  set(_strata_mmq_types q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
+  # ds-iq1s (talus#103): iq1_s, DeepSeek V4.1 UD-IQ1_M's gate/up L0-19 and down L0-4 experts
+  set(_strata_mmq_types q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
   # #296: OrcaRouter Q4_K_S's Q5_0 experts (Q4_K and Q5_1 come with STRATA_MMQ_KQUANTS on CUDA, S5's branch)
   if(STRATA_ORCA_Q4KS_MMQ)
     list(APPEND _strata_mmq_types q5_0)
@@ -1606,6 +1671,30 @@ if(STRATA_NATIVE_EXPERTS)
       add_test(NAME hip_prefill_fused_iq COMMAND hip_prefill_fused_iq)
       set_tests_properties(hip_prefill_fused_iq PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
       list(APPEND _strata_hip_tests hip_prefill_fused_iq)
+      if(STRATA_GEOMETRY STREQUAL "qwen4_35b")
+        # q4-prefill L1e: the K-quant expert kernels' variant against the shipped ones, bit for bit (+ --timing, --gguf)
+        add_executable(hip_prefill_kq_parity tests/cuda/prefill_kq_parity_test.cpp src/program/qwen4exp_r2v.cpp)
+        target_include_directories(hip_prefill_kq_parity PRIVATE "${_strata_gg}/include")
+        target_link_libraries(hip_prefill_kq_parity PRIVATE strata_prefill strata_mmq ggml-base strata_hip_runtime ${CMAKE_DL_LIBS})
+        add_test(NAME hip_prefill_kq_parity COMMAND hip_prefill_kq_parity)
+        set_tests_properties(hip_prefill_kq_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        list(APPEND _strata_hip_tests hip_prefill_kq_parity)
+        # q4-prefill L1a: the fp16-operand routed-expert kernels against a double reference, beside the int8 kernels' error
+        add_executable(hip_prefill_q4w16 tests/cuda/prefill_q4w16_test.cpp src/program/qwen4exp_r2v.cpp)
+        target_include_directories(hip_prefill_q4w16 PRIVATE "${_strata_gg}/include")
+        target_link_libraries(hip_prefill_q4w16 PRIVATE strata_prefill strata_mmq ggml-base strata_hip_runtime ${CMAKE_DL_LIBS})
+        add_test(NAME hip_prefill_q4w16 COMMAND hip_prefill_q4w16)
+        set_tests_properties(hip_prefill_q4w16 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+        list(APPEND _strata_hip_tests hip_prefill_q4w16)
+        # q4-prefill T21-L1m #5: the GDN alpha / beta narrow kernel against the hipBLASLt pair, both vs a double reference
+        add_executable(hip_prefill_gdnab tests/cuda/prefill_gdnab_test.cpp src/program/qwen4exp_r2v.cpp)
+        target_link_libraries(hip_prefill_gdnab PRIVATE strata_prefill strata_mmq ggml-base strata_hip_runtime ${CMAKE_DL_LIBS})
+        # q4-prefill L1a: host emulation of the fp16 decode (Fmt IQ4_XS / Q4_K / Q5_K) against ggml's dequantize, every value
+        add_executable(q4w16_decode_emu tests/cuda/q4w16_decode_emu.cpp)
+        target_include_directories(q4w16_decode_emu PRIVATE "${_strata_gg}/include")
+        target_link_libraries(q4w16_decode_emu PRIVATE ggml-base)
+        add_test(NAME q4w16_decode_emu COMMAND q4w16_decode_emu)
+      endif()
 
       # Numerical diagnostic: synthetic layouts by default, optional first-expert IQ3_XXS/IQ4_NL check with a pack.
       add_executable(hip_prefill_mmq_parity tests/hip/prefill_mmq_parity.cpp)
@@ -1725,6 +1814,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     src/qwen35/q36_adraft.cu
     src/qwen35/q36_dflash.cu
   )
+  if(STRATA_GEOMETRY STREQUAL "qwen4_35b")   # Qwen4 DFlash2 drafter: Qwen4 geometry only
+    list(APPEND _talus_kernels_sources src/core/q4_dflash.cpp)
+  endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/talus_kernels_decode.cpp")
     list(APPEND _talus_kernels_sources src/kernels/talus_kernels_decode.cpp)
   endif()
@@ -1740,6 +1832,33 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     if(STRATA_ENABLE_HIP)
       set_source_files_properties(src/glm/glm_kernels.cu src/kernels/cuda/glm_spike_kernels.cu PROPERTIES LANGUAGE HIP)
     endif()
+  endif()
+  # DeepSeek V4.1 port (talus#103 M3): MoE router (talus_ds_router); C ABI only (dlsym from the ds41 host)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ds41_moe.cu" AND STRATA_ENABLE_HIP)
+    list(APPEND _talus_kernels_sources src/kernels/cuda/ds41_moe.cu)
+    set_source_files_properties(src/kernels/cuda/ds41_moe.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  # DeepSeek V4.1 port (talus#103 M6): FP16-WMMA routed-expert prompt GEMM (TALUS_DS_MOE_F16, opt-in)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ds41_moe_f16.cu" AND STRATA_ENABLE_HIP)
+    list(APPEND _talus_kernels_sources src/kernels/cuda/ds41_moe_f16.cu)
+    set_source_files_properties(src/kernels/cuda/ds41_moe_f16.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  # DeepSeek V4.1 port (talus#103 M2/M3): attention-block decode kernels (rms*w, rope, FA tile replica)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ds41_attn.cu" AND STRATA_ENABLE_HIP)
+    list(APPEND _talus_kernels_sources src/kernels/cuda/ds41_attn.cu)
+    set_source_files_properties(src/kernels/cuda/ds41_attn.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  # Expert store GPU side (talus#103 M4, generic): remap / gate wait of the xstore miss ring; dlsym from talus-model xsgpu
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/xstore_remap.cu" AND STRATA_ENABLE_HIP)
+    list(APPEND _talus_kernels_sources src/kernels/cuda/xstore_remap.cu)
+    set_source_files_properties(src/kernels/cuda/xstore_remap.cu PROPERTIES LANGUAGE HIP)
+  endif()
+  # Native HIP Vision Encoder (GH #3 / ): C ABI include/talus_vit.h (talus_vit_create/encode/destroy)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/vit_kernels.cu"
+     AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/vision/vit_encoder.cpp"
+     AND STRATA_ENABLE_HIP)
+    list(APPEND _talus_kernels_sources src/vision/vit_kernels.cu src/vision/vit_encoder.cpp)
+    set_source_files_properties(src/vision/vit_kernels.cu src/vision/vit_encoder.cpp PROPERTIES LANGUAGE HIP)
   endif()
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/program/talus_qwen4exp_kernels.cpp")
     list(APPEND _talus_kernels_sources src/program/talus_qwen4exp_kernels.cpp)
@@ -1773,6 +1892,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill
       ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/vision
   )
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(talus_kernels PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)

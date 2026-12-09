@@ -130,6 +130,19 @@ typedef struct tk_qwen4exp_rust_driver {
     // When non-null (default in pure-Rust mode; null under --cpp-engine / TALUS_FN_CPP=1), Rust owns the entire
     // prefill, token loop, and speculative verify/MTP decode loop.
     int (*run_generate_loop)(void* user_data, struct tk_qwen4exp_gen_ctx* ctx);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // (appended) The request about to start has an explicit seed > 0; call before reset_request_spec
+    // (STRATA_SPEC_SEED_ISOLATE: seeded requests run on the draft policy's fixed priors).  Qwen4 build only (pairs with
+    // the Rust qwen4_35b feature).
+    void (*set_request_seeded)(void* user_data, int seeded);
+    // (appended) Qwen4 images on the C++ serve loop  ): the pictures of the GENI pixel-form line that
+    // next_line handed out last (`... img_keys=.. img_px=.. @px <ids>`; the Rust stdin reader holds its raw RGB frame).
+    // Encodes them in process and returns the embedding rows in HOST memory: *out_rows = every picture's rows back to
+    // back (n_embd floats each), *out_grids = n, nx, ny per picture, *out_n_images = the count, *out_ms = the encode
+    // time.  The pointers stay valid until the next call.  Returns 1; 0 = failed, `err` holds the text after "ERR ".
+    int (*geni_pixels)(void* user_data, const uint64_t* img_keys, size_t n_keys, int64_t n_embd, const float** out_rows,
+                       const int64_t** out_grids, size_t* out_n_images, double* out_ms, char* err, size_t err_cap);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 } tk_qwen4exp_rust_driver_t;
 
 typedef struct tk_qwen4exp_serve_ctx tk_qwen4exp_serve_ctx_t;
@@ -158,6 +171,9 @@ typedef struct tk_qwen4exp_serve_info {
     int32_t message_checkpoint_env;
     size_t n_eos;
     int64_t eos_ids[16];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    int64_t prefill_chunk;   // q4-prefill: the serve loop's prompt chunk (the Rust cut planner, state.rs q4_finalize_cuts)
+#endif
 } tk_qwen4exp_serve_info_t;
 
 typedef struct tk_qwen4exp_gen_info {

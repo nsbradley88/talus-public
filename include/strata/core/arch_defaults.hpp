@@ -25,4 +25,15 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 /// switches (they are read lazily, at first use).
 std::vector<std::string> apply_arch_defaults(const char* gcn_arch);
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// Qwen4-35B's default prompt path (C3, operator ruling 2026-12-05 10:16Z; gated v2.1 on ids-200 and ids-ho200), in a
+/// qwen4_35b-geometry build on gfx1151 only: STRATA_PF_FUSED, STRATA_PF_FUSED_KQ, STRATA_PREFILL_STREAM_MIN=128,
+/// STRATA_PF_GEMM, STRATA_PF_HCDOWN, STRATA_HC_UPMIX, STRATA_Q4P_TILE_ATTN, STRATA_SELECT_WMMA - rounding-level
+/// against the reference prompt path, so not in the exact table above.  A switch the user set is kept;
+/// STRATA_Q4_PREFILL_REFERENCE=1 sets none of them (the reference path, as before C3).  Call after apply_arch_defaults.
+/// Returns the names it set (empty in every other build or architecture).
+std::vector<std::string> apply_qwen4_prefill_defaults(const char* gcn_arch);
+
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 }  // namespace strata::core

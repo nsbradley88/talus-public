@@ -482,6 +482,35 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     return Ticket{id};
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+size_t PleReader::cache_lookup(const uint32_t* rows, size_t n, uint8_t* out_raw, std::vector<uint32_t>& miss) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    size_t hits = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t* dst = out_raw + i * m.row_bytes;
+        if (rows[i] >= m.n_rows) { std::memset(dst, 0, m.row_bytes); ++m.stats.requests; continue; }
+        if (const uint8_t* hit = m.cache.find(rows[i])) {
+            std::memcpy(dst, hit, m.row_bytes);
+            ++m.stats.requests;
+            ++m.stats.cache_hits;
+            ++hits;
+            continue;
+        }
+        miss.push_back((uint32_t) i);
+    }
+    return hits;
+}
+void PleReader::cache_fill(const uint32_t* rows, const uint8_t* raw, size_t n) {
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    for (size_t i = 0; i < n; ++i)
+        if (rows[i] < m.n_rows) m.cache.insert(rows[i], raw + i * m.row_bytes);
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool PleReader::collect(Ticket t, std::string& err) {
     Impl& m = *impl_;
     const double start = now_us();

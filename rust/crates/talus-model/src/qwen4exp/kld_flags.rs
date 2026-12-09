@@ -339,6 +339,78 @@ pub fn split_rust_only_flags<S: AsRef<str>>(
     Ok((out, opts))
 }
 
+/// Rust-only native HIP vision encoder CLI flags (`--mmproj`, `--vision-max-tokens`, `--vision-max-rows`).
+/// These are stripped before passing `argv` to `generate.cpp`, which only expects `--vision`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisionCliOpts {
+    pub mmproj: Option<PathBuf>,
+    pub max_tokens: Option<i32>,
+    pub max_rows: Option<i64>,
+    /// Observed from `--device N` (which remains in `argv` for C++) so the vision encoder uses the same HIP device.
+    pub device: Option<i32>,
+}
+
+/// Strips `--mmproj`, `--vision-max-tokens`, and `--vision-max-rows` from `argv` while preserving `--device N`.
+pub fn split_vision_flags<S: AsRef<str>>(
+    argv: &[S],
+) -> Result<(Vec<String>, VisionCliOpts), String> {
+    let mut out = Vec::with_capacity(argv.len());
+    let mut opts = VisionCliOpts::default();
+    let mut i = 0usize;
+    while i < argv.len() {
+        let a = argv[i].as_ref();
+        let val = |idx: usize| -> Result<String, String> {
+            argv.get(idx + 1)
+                .map(|v| v.as_ref().to_string())
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a {
+            "--mmproj" => {
+                opts.mmproj = Some(PathBuf::from(val(i)?));
+                i += 2;
+            }
+            "--vision-max-tokens" => {
+                let v = val(i)?;
+                let n: i32 = v
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--vision-max-tokens: bad count '{v}'"))?;
+                opts.max_tokens = Some(n);
+                i += 2;
+            }
+            "--vision-max-rows" => {
+                let v = val(i)?;
+                let n: i64 = v
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| format!("--vision-max-rows: bad count '{v}'"))?;
+                opts.max_rows = Some(n);
+                i += 2;
+            }
+            "--device" => {
+                out.push(a.to_string());
+                if let Some(v) = argv.get(i + 1) {
+                    let s = v.as_ref();
+                    if let Ok(d) = s.parse::<i32>() {
+                        opts.device = Some(d);
+                    }
+                    out.push(s.to_string());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push(a.to_string());
+                i += 1;
+            }
+        }
+    }
+    Ok((out, opts))
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // --dump-logits row selection (include/strata/program/logits_selection.hpp)
 // ---------------------------------------------------------------------------------------------------------------
@@ -1028,6 +1100,32 @@ mod tests {
         assert_eq!(o.kld_in, Some(PathBuf::from("r.bin")));
         assert_eq!(o.kld_top, 64);
         assert!(split_rust_only_flags(&["x", "--kld-in"]).is_err());
+    }
+
+    #[test]
+    fn vision_flags_are_split_and_device_preserved() {
+        let argv = [
+            "talus-cli",
+            "--pack",
+            "x",
+            "--device",
+            "1",
+            "--mmproj",
+            "/models/mmproj.gguf",
+            "--vision-max-tokens",
+            "2048",
+            "--vision-max-rows",
+            "4096",
+        ];
+        let (out, o) = split_vision_flags(&argv).unwrap();
+        assert_eq!(out, vec!["talus-cli", "--pack", "x", "--device", "1"]);
+        assert_eq!(o.mmproj, Some(PathBuf::from("/models/mmproj.gguf")));
+        assert_eq!(o.max_tokens, Some(2048));
+        assert_eq!(o.max_rows, Some(4096));
+        assert_eq!(o.device, Some(1));
+        assert!(split_vision_flags(&["x", "--mmproj"]).is_err());
+        assert!(split_vision_flags(&["x", "--vision-max-tokens", "0"]).is_err());
+        assert!(split_vision_flags(&["x", "--vision-max-rows", "-1"]).is_err());
     }
 
     #[test]

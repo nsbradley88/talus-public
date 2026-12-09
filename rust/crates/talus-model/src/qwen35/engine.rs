@@ -372,6 +372,24 @@ pub struct Q36Engine {
     pub kc: Vec<*mut u16>,
     pub vc: Vec<*mut u16>,
     pub vtc: Vec<*mut u16>,
+    /// Talus 2.0 vision: device int32 [cells][3] (t, h, w) interleaved M-RoPE positions of the active request with
+    /// pictures (`set_mrope_table`); null (the default, and every text-only request) = the attention layers rotate by
+    /// the cell index with the unchanged `tk_q36_attn_prep` kernel.
+    pub mrope_tab: *mut i32,
+    /// cells the table holds (its allocation), 0 when none
+    pub mrope_cells: usize,
+    /// the table is in use for the current request (`set_mrope_table` .. `clear_mrope_table`); false = text path
+    pub mrope_active: bool,
+    /// Talus 2.0 vision: the current request's picture rows (device f32, n_embd each, gathered by `set_image_rows`),
+    /// their capacity in floats, and per prompt cell the float offset of its row (-1 = text). Active only between
+    /// `set_image_rows` and `clear_image_rows`; prompt chunks (`cur_p0_h >= 0`) then overwrite the token embedding of
+    /// each `<|image_pad|>` cell with its row right after `tk_q36_embed_rows`.
+    pub img_active: bool,
+    pub img_rows: *mut f32,
+    pub img_rows_cap: usize,
+    pub img_row_of: Vec<i64>,
+    /// `opts.use_graph` while a table is active (graphs captured for text replay the unchanged kernel: off meanwhile)
+    pub mrope_saved_graph: Option<bool>,
     /// rd-kv27 (TALUS_Q27_KV8=1): the int8 copy read by decode / verify attention (`kv8.rs` layouts); empty when off
     pub kv8: bool,
     pub kv8_variant: i32,
@@ -622,6 +640,18 @@ pub type Engine = Q36Engine;
 impl Drop for Q36Engine {
     fn drop(&mut self) {
         self.destroy_graphs();
+        if !self.mrope_tab.is_null() {
+            unsafe {
+                let _ = hipFree(self.mrope_tab.cast::<c_void>());
+            }
+            self.mrope_tab = ptr::null_mut();
+        }
+        if !self.img_rows.is_null() {
+            unsafe {
+                let _ = hipFree(self.img_rows.cast::<c_void>());
+            }
+            self.img_rows = ptr::null_mut();
+        }
         self.dl.free_buffers();
         self.df.free_buffers();
         if !self.s_main.is_null() {
@@ -656,6 +686,138 @@ impl Drop for Q36Engine {
 }
 
 impl Q36Engine {
+    /// Talus 2.0 vision: activate interleaved M-RoPE for the current request with pictures. `tab` = (t, h, w) per
+    /// cell, 3 x cells int32 (cells must cover every cell the request writes: prompt + generation + verify window).
+    /// Graph replay is turned off until `clear_mrope_table` (graphs hold the text kernel). Text-only requests never
+    /// call this, so their path is unchanged.
+    pub fn set_mrope_table(&mut self, tab: &[i32]) -> std::result::Result<(), String> {
+        if tab.len() % 3 != 0 {
+            return Err("mrope table: length is not a multiple of 3".into());
+        }
+        let cells = tab.len() / 3;
+        if cells > self.ctx_len as usize {
+            return Err(format!(
+                "mrope table: {cells} cells exceed the context ({})",
+                self.ctx_len
+            ));
+        }
+        if self.mrope_tab.is_null() {
+            // one allocation for the whole context: no reallocation between requests
+            let bytes = (self.ctx_len as usize) * 3 * 4;
+            let p = hip_malloc_bytes(bytes).map_err(|e| format!("mrope table: {e}"))?;
+            self.mrope_tab = p.cast::<i32>();
+            self.mrope_cells = self.ctx_len as usize;
+        }
+        let rc = unsafe {
+            hipMemcpy(
+                self.mrope_tab.cast::<c_void>(),
+                tab.as_ptr().cast::<c_void>(),
+                tab.len() * 4,
+                HIP_MEMCPY_HOST_TO_DEVICE,
+            )
+        };
+        if rc != hipSuccess {
+            return Err(format!("mrope table: upload failed ({rc:?})"));
+        }
+        if self.mrope_saved_graph.is_none() {
+            self.mrope_saved_graph = Some(self.opts.use_graph);
+            self.opts.use_graph = false;
+        }
+        self.mrope_active = true;
+        Ok(())
+    }
+
+    /// Talus 2.0 vision: the request's pictures. `parts` = (device rows, row count) per picture in prompt order (they
+    /// are copied, back to back, into the engine's buffer on `s_main`, so the encoder may release them after the
+    /// prompt pass); `row_of` = per prompt cell the float offset of its row in that concatenation, -1 for text
+    /// (`qwen4exp::vision_req::place`).
+    pub fn set_image_rows(
+        &mut self,
+        parts: &[(*const f32, usize)],
+        row_of: Vec<i64>,
+    ) -> std::result::Result<(), String> {
+        let e = self.model().g.n_embd as usize;
+        let need: usize = parts.iter().map(|&(_, n)| n * e).sum();
+        if need > self.img_rows_cap {
+            if !self.img_rows.is_null() {
+                unsafe {
+                    let _ = hipFree(self.img_rows.cast::<c_void>());
+                }
+                self.img_rows = ptr::null_mut();
+                self.img_rows_cap = 0;
+            }
+            let p = hip_malloc_bytes(need * 4).map_err(|x| format!("image rows: {x}"))?;
+            self.img_rows = p.cast::<f32>();
+            self.img_rows_cap = need;
+        }
+        let mut off = 0usize;
+        for &(src, n) in parts {
+            let rc = unsafe {
+                hipMemcpyAsync(
+                    self.img_rows.add(off).cast::<c_void>(),
+                    src.cast::<c_void>(),
+                    n * e * 4,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    self.s_main,
+                )
+            };
+            if rc != hipSuccess {
+                return Err(format!("image rows: copy failed ({rc:?})"));
+            }
+            off += n * e;
+        }
+        if row_of.iter().any(|&o| o >= 0 && (o as usize) + e > off) {
+            return Err("image rows: a cell points past the rows".into());
+        }
+        self.img_row_of = row_of;
+        self.img_active = true;
+        Ok(())
+    }
+
+    pub fn clear_image_rows(&mut self) {
+        self.img_active = false;
+        self.img_row_of.clear();
+    }
+
+    /// The prompt chunk [cur_p0_h, cur_p0_h + n_tok): overwrite the embeddings of its picture cells (runs of
+    /// consecutive rows, one copy each) in `self.x`. Only called while `img_active`.
+    fn inject_image_rows(&mut self, n_tok: i32) {
+        let e = self.model().g.n_embd as usize;
+        let c0 = self.cur_p0_h as usize;
+        let mut r = 0usize;
+        while r < n_tok as usize {
+            let off = self.img_row_of.get(c0 + r).copied().unwrap_or(-1);
+            if off < 0 {
+                r += 1;
+                continue;
+            }
+            let mut k = 1usize;
+            while r + k < n_tok as usize
+                && self.img_row_of.get(c0 + r + k).copied().unwrap_or(-1) == off + (k * e) as i64
+            {
+                k += 1;
+            }
+            unsafe {
+                let _ = hipMemcpyAsync(
+                    self.x.add(r * e).cast::<c_void>(),
+                    self.img_rows.add(off as usize).cast::<c_void>(),
+                    k * e * 4,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    self.s_main,
+                );
+            }
+            r += k;
+        }
+    }
+
+    /// Back to the text path: the attention layers rotate by the cell index again (the table stays allocated).
+    pub fn clear_mrope_table(&mut self) {
+        self.mrope_active = false;
+        if let Some(g) = self.mrope_saved_graph.take() {
+            self.opts.use_graph = g;
+        }
+    }
+
     /// Construct and initialize a `Q36Engine` for `model` with maximum context `ctx_len`.
     pub fn new(model: &Q36Model, ctx_len: i32) -> Result<Self> {
         Self::new_with_batch(model, ctx_len, 512)
@@ -703,6 +865,14 @@ impl Q36Engine {
             kc: Vec::new(),
             vc: Vec::new(),
             vtc: Vec::new(),
+            mrope_tab: ptr::null_mut(),
+            mrope_cells: 0,
+            mrope_saved_graph: None,
+            mrope_active: false,
+            img_active: false,
+            img_rows: ptr::null_mut(),
+            img_rows_cap: 0,
+            img_row_of: Vec::new(),
             kv8: false,
             kv8_variant: 0,
             kq8: Vec::new(),
@@ -3291,30 +3461,59 @@ impl Q36Engine {
                 self.apply(wv, self.h, self.v, T);
             }
 
-            let _ = tk_q36_attn_prep(
-                self.tk.as_ptr(),
-                T,
-                self.qg,
-                self.k,
-                self.v,
-                L.q_norm_ptr,
-                L.k_norm_ptr,
-                self.q,
-                self.gate,
-                self.kc[s].cast::<c_void>(),
-                self.vc[s].cast::<c_void>(),
-                H,
-                HKV,
-                HD,
-                g.n_rot as i32,
-                pos0,
-                self.ctx_len,
-                g.rope_freq_base,
-                eps,
-                self.vtc[s].cast::<c_void>(),
-                self.vt_ctx,
-                stream,
-            );
+            if !self.mrope_active {
+                let _ = tk_q36_attn_prep(
+                    self.tk.as_ptr(),
+                    T,
+                    self.qg,
+                    self.k,
+                    self.v,
+                    L.q_norm_ptr,
+                    L.k_norm_ptr,
+                    self.q,
+                    self.gate,
+                    self.kc[s].cast::<c_void>(),
+                    self.vc[s].cast::<c_void>(),
+                    H,
+                    HKV,
+                    HD,
+                    g.n_rot as i32,
+                    pos0,
+                    self.ctx_len,
+                    g.rope_freq_base,
+                    eps,
+                    self.vtc[s].cast::<c_void>(),
+                    self.vt_ctx,
+                    stream,
+                );
+            } else {
+                // Talus 2.0 vision: a request with pictures (interleaved M-RoPE; cache cells unchanged)
+                let _ = tk_q36_attn_prep_mrope(
+                    self.tk.as_ptr(),
+                    T,
+                    self.qg,
+                    self.k,
+                    self.v,
+                    L.q_norm_ptr,
+                    L.k_norm_ptr,
+                    self.q,
+                    self.gate,
+                    self.kc[s].cast::<c_void>(),
+                    self.vc[s].cast::<c_void>(),
+                    H,
+                    HKV,
+                    HD,
+                    g.n_rot as i32,
+                    pos0,
+                    self.ctx_len,
+                    g.rope_freq_base,
+                    eps,
+                    self.vtc[s].cast::<c_void>(),
+                    self.vt_ctx,
+                    self.mrope_tab,
+                    stream,
+                );
+            }
             if self.kv8 {
                 // the rows just written, into the int8 copy (prompt rows too: decode reads every cell)
                 self.kv8_put(s, pos0, 0, T, self.s_main);
@@ -4436,6 +4635,10 @@ impl Q36Engine {
             self.x,
             stream,
         );
+        if self.img_active && self.cur_p0_h >= 0 {
+            // Talus 2.0 vision: picture rows replace their <|image_pad|> embeddings (text requests never get here)
+            self.inject_image_rows(n_tok);
+        }
         if n_tok <= self.gemm_t && (E & 31) == 0 {
             let _ = tk_q36_rms_q8(
                 self.tk.as_ptr(),

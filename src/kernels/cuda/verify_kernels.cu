@@ -437,6 +437,115 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse2 item 7 (STRATA_Q4_FOLD): gdn_step_split_kernel<true> that first replays the previous window's kept rows
+// (carry_h / carry_g / carry_b, *carry_n rows; gdn_step_split_kernel<false>'s iteration, the commit replay's arithmetic),
+// writes that committed state back, then runs the window's rows from it exactly as gdn_step_split_kernel<true>.
+__global__ void __launch_bounds__(GS_COLS * RG) gdn_step_fold_kernel(float* __restrict__ state,
+                                                                     const float* __restrict__ hbuf, int C,
+                                                                     const float* __restrict__ gate,
+                                                                     const float* __restrict__ beta,
+                                                                     float* __restrict__ y, int h_k, int h_v, int T,
+                                                                     const int32_t* __restrict__ n_keep,
+                                                                     int t_out_begin,
+                                                                     const float* __restrict__ carry_h,
+                                                                     const float* __restrict__ carry_g,
+                                                                     const float* __restrict__ carry_b,
+                                                                     const int32_t* __restrict__ carry_n) {
+    const int nc = *carry_n;
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][GS_COLS];
+    const int head = blockIdx.x;
+    const int c0 = blockIdx.y * GS_COLS;
+    const int lc = threadIdx.x;                 // local column
+    const int col = c0 + lc;
+    const int rg = threadIdx.y;
+    const int tid = rg * GS_COLS + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    const int n = n_keep ? *n_keep : T;
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < nc; ++t) {   // the carry rows: gdn_step_split_kernel<false>'s iteration
+        const float* ht = carry_h + (size_t) t * C;
+        __syncthreads();
+        if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
+        __syncthreads();
+        const float g = __expf(carry_g[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * carry_b[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+    }
+    if (nc > 0) {   // the committed state (what the commit's replay writes), before the window's own rows
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t) t * C;
+        __syncthreads();
+        if (tid < S) { sk[tid] = ht[qk + qh * S + tid]; sq[tid] = ht[qh * S + tid]; }
+        __syncthreads();
+        const float g = __expf(gate[(size_t) t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        __syncthreads();
+        red[rg][lc] = o;
+        __syncthreads();
+        if (rg == 0 && t >= t_out_begin)
+            y[(size_t) t * value_dim + head * S + col] =
+                (red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc]) * rsqrtf((float) S);
+    }
+    if (n_keep != nullptr && n > 0) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+// the commit's carry: rows [0, *n_keep) of every GDN layer's h / gate / beta (blockIdx.y = layer, blockIdx.z = row), and
+// carry_n = *n_keep (pure copies)
+__global__ void gdn_carry_copy_kernel(const float* __restrict__ h0, long long h_stride, const float* __restrict__ g0,
+                                      const float* __restrict__ b0, long long gb_stride, float* __restrict__ ch0,
+                                      float* __restrict__ cg0, float* __restrict__ cb0, int C, int h_v,
+                                      const int32_t* __restrict__ n_keep, int32_t* __restrict__ carry_n) {
+    const int n = *n_keep;
+    const int t = blockIdx.z;
+    if (blockIdx.x == 0 && blockIdx.y == 0 && t == 0 && threadIdx.x == 0) *carry_n = n;
+    if (t >= n) return;
+    const long long L = blockIdx.y;
+    const float* h = h0 + L * h_stride + (long long) t * C;
+    float* ch = ch0 + L * h_stride + (long long) t * C;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < C; c += gridDim.x * blockDim.x) ch[c] = h[c];
+    if (blockIdx.x == 0)
+        for (int c = threadIdx.x; c < h_v; c += blockDim.x) {
+            cg0[L * gb_stride + (long long) t * h_v + c] = g0[L * gb_stride + (long long) t * h_v + c];
+            cb0[L * gb_stride + (long long) t * h_v + c] = b0[L * gb_stride + (long long) t * h_v + c];
+        }
+}
+#endif
 
 
 // S26: the state-only replay (the commit) with its per-token inputs prefetched - gate, beta and the v column of every
@@ -507,6 +616,81 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
         for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
     }
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse2 item 7 (STRATA_Q4_FOLD flush): gdn_state_replay_kernel for every GDN layer in one launch (blockIdx.z = the
+// layer; its state / rows / gate / beta at z times the strides) - the body below is gdn_state_replay_kernel's text.
+template<int MAXT>
+__global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_layers_kernel(float* __restrict__ state0,
+                                                                               long long state_stride,
+                                                                               const float* __restrict__ hbuf0,
+                                                                               long long h_stride, int C,
+                                                                               const float* __restrict__ gate0,
+                                                                               const float* __restrict__ beta0,
+                                                                               long long gb_stride, int h_k, int h_v,
+                                                                               int T, const int32_t* __restrict__ n_keep) {
+    float* __restrict__ const state = state0 + (long long) blockIdx.z * state_stride;
+    const float* __restrict__ const hbuf = hbuf0 + (long long) blockIdx.z * h_stride;
+    const float* __restrict__ const gate = gate0 + (long long) blockIdx.z * gb_stride;
+    const float* __restrict__ const beta = beta0 + (long long) blockIdx.z * gb_stride;
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RG][GS_COLS];
+    const int head = blockIdx.x;
+    const int c0 = blockIdx.y * GS_COLS;
+    const int lc = threadIdx.x;
+    const int col = c0 + lc;
+    const int rg = threadIdx.y;
+    const int tid = rg * GS_COLS + lc;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    const int n = n_keep ? *n_keep : T;
+    float gv[MAXT], bv[MAXT], vv[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t < n) {
+            gv[t] = gate[(size_t) t * h_v + head];
+            bv[t] = beta[(size_t) t * h_v + head];
+            vv[t] = hbuf[(size_t) t * C + 2 * qk + head * S + col];
+        }
+    }
+    float kn = 0.0f, qn = 0.0f;
+    if (n > 0) { kn = hbuf[qk + qh * S + tid]; qn = hbuf[qh * S + tid]; }
+    float s[RPG];
+    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        __syncthreads();
+        sk[tid] = kn; sq[tid] = qn;
+        __syncthreads();
+        if (t + 1 < n) {
+            const float* hn = hbuf + (size_t) (t + 1) * C;
+            kn = hn[qk + qh * S + tid]; qn = hn[qh * S + tid];
+        }
+        const float g = __expf(gv[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        red[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red[0][lc] + red[1][lc] + red[2][lc] + red[3][lc];
+        const float delta = (vv[t] - g * kv_col) * bv[t];
+        float o = 0.0f;   // unused: kept because the measured code had it (without it: 51 us instead of 39 at 1 row)
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
+            o = fmaf(s[r], sq[rg * RPG + r], o);
+        }
+        (void) o;
+    }
+    if (n_keep != nullptr && n > 0) {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
+}
+#endif
 // y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
 // code shape (S x RG threads; rg 0 holds oc, the other row groups contribute 0 to wsum), reading oc from y
 template<bool Q>
@@ -717,6 +901,29 @@ void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, 
     check("copy_row_to_first");
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+namespace {
+// q4-vfuse STRATA_MTP_QFUSE: copy_row_to_first plus the row's q8_1 image (q_words 32-bit words a row) in one launch
+__global__ void copy_row_to_first_q8_kernel(const int32_t* __restrict__ row_dev, float* a, int64_t a_n, float* b,
+                                            int64_t b_n, float* c, int64_t c_n, uint32_t* q, int64_t q_words) {
+    const int64_t row = *row_dev;
+    if (row == 0) return;
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = i0; i < a_n; i += st) a[i] = a[row * a_n + i];
+    for (int64_t i = i0; i < b_n; i += st) b[i] = b[row * b_n + i];
+    for (int64_t i = i0; i < c_n; i += st) c[i] = c[row * c_n + i];
+    for (int64_t i = i0; i < q_words; i += st) q[i] = q[row * q_words + i];
+}
+}  // namespace
+
+void copy_row_to_first_q8(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
+                          uint8_t* q8_1, int64_t q8_row_bytes, void* stream) {
+    copy_row_to_first_q8_kernel<<<16, 256, 0, (cudaStream_t) stream>>>(row_dev, a, a_n, b, b_n, c, c_n, (uint32_t*) q8_1,
+                                                                       q8_row_bytes / 4);
+    check("copy_row_to_first_q8");
+}
+
+#endif
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
     mtp_select_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
@@ -1568,4 +1775,77 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+bool gdn_step_fold(float* state, const float* h, int conv_channels, const float* gate, const float* beta, const float* z,
+                   const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* stream, int t_out_begin,
+                   void* xq_out, const float* carry_h, const float* carry_g, const float* carry_b,
+                   const int32_t* carry_n) {
+    // gdn_step_norm_multi's split branch with outputs, no self-commit (n_keep null), plus the carry prefix
+    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    if (!split || !state || !h || !gate || !beta || !z || !gamma || !y || !carry_h || !carry_g || !carry_b || !carry_n ||
+        h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyMaxT || t_out_begin < 0 || n_tok - t_out_begin < 2)
+        return false;
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
+    gdn_step_fold_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok,
+                                                                     nullptr, t_out_begin, carry_h, carry_g, carry_b, carry_n);
+    const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+    if (xq) gdn_out_norm_kernel<true><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, nullptr, t_out_begin, xq);
+    else gdn_out_norm_kernel<false><<<ng, dim3(S, RG), 0, (cudaStream_t) stream>>>(z, gamma, eps, y, h_v, n_tok, nullptr, t_out_begin, nullptr);
+    check("gdn_step_fold");
+    return true;
+}
+
+void gdn_carry_replay(float* state, const float* carry_h, int conv_channels, const float* carry_g, const float* carry_b,
+                      int h_k, int h_v, int n_max, const int32_t* carry_n, void* stream) {
+    // gdn_step_norm_multi's commit (split, t_out_begin = n_tok, n_keep = carry_n) on the carry rows
+    const dim3 grid((unsigned) h_v, S / GS_COLS), block(GS_COLS, RG);
+    if (n_max <= kVerifyMaxTBase)
+        gdn_state_replay_kernel<kVerifyMaxTBase><<<grid, block, 0, (cudaStream_t) stream>>>(
+            state, carry_h, conv_channels, carry_g, carry_b, h_k, h_v, n_max, carry_n);
+    else if (n_max <= kVerifyMaxTCopy16)
+        gdn_state_replay_kernel<kVerifyMaxTCopy16><<<grid, block, 0, (cudaStream_t) stream>>>(
+            state, carry_h, conv_channels, carry_g, carry_b, h_k, h_v, n_max, carry_n);
+    else
+        gdn_state_replay_kernel<kVerifyMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(
+            state, carry_h, conv_channels, carry_g, carry_b, h_k, h_v, n_max, carry_n);
+    check("gdn_carry_replay");
+}
+
+void gdn_carry_replay_layers(float* state, int64_t state_stride, const float* carry_h, int64_t h_stride,
+                             const float* carry_g, const float* carry_b, int64_t gb_stride, int conv_channels, int h_k,
+                             int h_v, int n_max, int n_layers, const int32_t* carry_n, void* stream) {
+    const dim3 grid((unsigned) h_v, S / GS_COLS, (unsigned) n_layers), block(GS_COLS, RG);
+    cudaStream_t st = (cudaStream_t) stream;
+    if (n_max <= kVerifyMaxTBase)
+        gdn_state_replay_layers_kernel<kVerifyMaxTBase><<<grid, block, 0, st>>>(state, (long long) state_stride, carry_h,
+            (long long) h_stride, conv_channels, carry_g, carry_b, (long long) gb_stride, h_k, h_v, n_max, carry_n);
+    else if (n_max <= kVerifyMaxTCopy16)
+        gdn_state_replay_layers_kernel<kVerifyMaxTCopy16><<<grid, block, 0, st>>>(state, (long long) state_stride, carry_h,
+            (long long) h_stride, conv_channels, carry_g, carry_b, (long long) gb_stride, h_k, h_v, n_max, carry_n);
+    else
+        gdn_state_replay_layers_kernel<kVerifyMaxT><<<grid, block, 0, st>>>(state, (long long) state_stride, carry_h,
+            (long long) h_stride, conv_channels, carry_g, carry_b, (long long) gb_stride, h_k, h_v, n_max, carry_n);
+    check("gdn_carry_replay_layers");
+}
+
+void gdn_conv_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            int conv_channels, int n_layers, const int32_t* n_keep, void* stream) {
+    gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0,
+                                    (cudaStream_t) stream>>>(state + conv_off, (long long) state_stride, qkv,
+                                                             (long long) qkv_stride, conv_channels, n_keep);
+    check("gdn_conv_commit_layers");
+}
+
+void gdn_carry_copy(const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride, float* carry_h,
+                    float* carry_g, float* carry_b, int conv_channels, int h_v, int n_max, int n_layers,
+                    const int32_t* n_keep, int32_t* carry_n, void* stream) {
+    const dim3 grid(8u, (unsigned) n_layers, (unsigned) n_max);
+    gdn_carry_copy_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(h, (long long) h_stride, gate, beta, (long long) gb_stride,
+                                                                    carry_h, carry_g, carry_b, conv_channels, h_v, n_keep,
+                                                                    carry_n);
+    check("gdn_carry_copy");
+}
+
+#endif
 }  // namespace strata::kernels

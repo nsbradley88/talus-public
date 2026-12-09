@@ -2,7 +2,7 @@
 //!
 //! Direct port of `tools/strata_tokenizer.py`, supporting:
 //! - GPT-2 byte-to-unicode mapping (`bytes_to_unicode`)
-//! - Multi-stage regex pre-tokenizers (`qwen35`, `laguna`, `qwen2`, `glm4`, `default`)
+//! - Multi-stage regex pre-tokenizers (`qwen35`, `laguna`, `qwen2`, `glm4`, `deepseek-v3`/`joyai-llm`, `default`)
 //! - Exact BPE merge ordering (lowest merge rank first, leftmost tie-break) with heap fast-path
 //! - Special (type 4 `USER_DEFINED`) and control (type 3 `CONTROL`) token splitting and `plain` spans
 //! - Loading from extracted tokenizer directories or directly from GGUF headers/metadata
@@ -59,16 +59,44 @@ pub const GLM4_PATTERN: &str = concat!(
 pub const GPT2_PATTERN: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
+/// DeepSeek-V3 / V4 / V4.1 three-stage pre-tokenizer (`tokenizer.ggml.pre == "deepseek-v3"` or `"joyai-llm"`, the
+/// name the DeepSeek V4.1 GGUFs carry): digit runs of at most 3, then CJK/kana runs, then the word/punctuation
+/// split. Each stage splits the pieces of the previous one (Split, behavior Isolated, in tokenizer.json).
+/// The CJK range is U+4E00-U+9FA5, U+3040-U+309F, U+30A0-U+30FF.
+pub const DEEPSEEK_V3_PATTERNS: [&str; 3] = [
+    r"\p{N}{1,3}",
+    "[\u{4E00}-\u{9FA5}\u{3040}-\u{309F}\u{30A0}-\u{30FF}]+",
+    concat!(
+        r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+"##,
+        r"|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+",
+        r"| ?[\p{P}\p{S}]+[\r\n]*",
+        r"|\s*[\r\n]+",
+        r"|\s+(?!\S)",
+        r"|\s+",
+    ),
+];
+
 /// Return the pre-tokenizer regex stages for a `tokenizer.ggml.pre` identifier.
 pub fn pre_patterns(pre: &str) -> Result<&'static [&'static str], TokenizerError> {
     match pre {
         "qwen35" | "default" | "" => Ok(&[QWEN35_PATTERN]),
+        // Qwen4 (Qwen4-35B-A3B): llama.cpp's LLAMA_VOCAB_PRE_TYPE_QWEN35 regex, plus ignore_merges (`ignores_merges`)
+        #[cfg(feature = "qwen4_35b")]
+        "qwen4" => Ok(&[QWEN35_PATTERN]),
         "laguna" => Ok(&LAGUNA_PATTERNS),
         "qwen2" => Ok(&[QWEN2_PATTERN]),
         "glm4" | "chatglm4" | "llama3" | "llama-bpe" => Ok(&[GLM4_PATTERN]),
         "gpt2" => Ok(&[GPT2_PATTERN]),
+        "deepseek-v3" | "joyai-llm" => Ok(&DEEPSEEK_V3_PATTERNS),
         other => Err(TokenizerError::UnknownPreTokenizer(other.to_string())),
     }
+}
+
+/// Whether a pre-tokenizer emits a pre-token piece that is itself a vocabulary token directly, without BPE merges
+/// (llama-vocab.cpp: `if (vocab.get_ignore_merges() && text_to_token(word) != LLAMA_TOKEN_NULL)`): `qwen4`.
+#[cfg(feature = "qwen4_35b")]
+pub fn ignores_merges(pre: &str) -> bool {
+    matches!(pre, "qwen4")
 }
 
 /// Errors produced when loading or using a [`Tokenizer`].
@@ -549,6 +577,15 @@ impl Tokenizer {
             .collect()
     }
 
+    /// Tokens of GGUF type USER_DEFINED (4); the encoder parses these as specials too.
+    pub fn user_defined_tokens(&self) -> Vec<&str> {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| (self.token_type[i] == 4).then_some(s.as_str()))
+            .collect()
+    }
+
     /// Return the BOS token ID if configured.
     pub fn bos_token_id(&self) -> Option<u32> {
         self.special_ids.get("bos").copied().flatten()
@@ -600,6 +637,12 @@ impl Tokenizer {
         }
         if piece.len() == 1 {
             return self.vocab.get(&mapped).copied().into_iter().collect();
+        }
+        #[cfg(feature = "qwen4_35b")]
+        if ignores_merges(&self.pre) {
+            if let Some(&id) = self.vocab.get(&mapped) {
+                return vec![id];
+            }
         }
         if let Ok(cache) = self.bpe_cache.read() {
             if let Some(hit) = cache.map.get(&mapped) {

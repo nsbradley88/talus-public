@@ -297,6 +297,20 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// Optional DFlash2 hidden-state taps: 5 device buffers (each `max_t * n_embd` floats) filled inside the
+    /// captured verify graph from `mixed_` on `tap_layers[0..4]`. Null (default): zero graph nodes, zero overhead.
+    void set_dflash_taps(float* const* taps, const int* tap_layers) {
+        if (taps != nullptr && tap_layers != nullptr) {
+            for (int i = 0; i < 5; ++i) { dflash_taps_[i] = taps[i]; dflash_tap_layers_[i] = tap_layers[i]; }
+            dflash_taps_on_ = true;
+        } else {
+            for (int i = 0; i < 5; ++i) { dflash_taps_[i] = nullptr; dflash_tap_layers_[i] = -1; }
+            dflash_taps_on_ = false;
+        }
+    }
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -323,13 +337,21 @@ private:
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     int brow_[8] = {};                     ///< ... and row t is slot brow_[t]
+#else   // T21-U50
+    int brow_[strata::kernels::kVerifyMaxT] = {};          ///< ... and row t is slot brow_[t]
+#endif  // T21-U50
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     int last_rows_[8] = {};                ///< the slots of the last batch window's rows
+#else   // T21-U50
+    int last_rows_[strata::kernels::kVerifyMaxT] = {};     ///< the slots of the last batch window's rows
+#endif  // T21-U50
     std::vector<int> bkey(const int* rows, int S, int hbase) const {   // #871: the doorbell variant has its own graphs
         std::vector<int> k = batch_key(rows, S, hbase);
         k.push_back(ar_off_ ? 1 : 0);
@@ -346,14 +368,22 @@ private:
     bool b_running_ = false;
     int64_t b_k_ = 0, b_steps_ = 0;
     std::chrono::steady_clock::time_point b_last_;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     int32_t b_out_[8] = {};
+#else   // T21-U50
+    int32_t b_out_[strata::kernels::kVerifyMaxT] = {};
+#endif  // T21-U50
     std::vector<strata::kernels::SamplerParams> slot_sp_;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     int64_t last_pos_b_[8] = {};
+#else   // T21-U50
+    int64_t last_pos_b_[strata::kernels::kVerifyMaxT] = {};
+#endif  // T21-U50
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
@@ -448,6 +478,11 @@ private:
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
     int32_t last_tokens_[strata::kernels::kVerifyMaxT] = {};
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    bool dflash_taps_on_ = false;
+    float* dflash_taps_[5] = {};
+    int dflash_tap_layers_[5] = {-1, -1, -1, -1, -1};
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     int64_t n_vocab_ = 0;
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
@@ -460,6 +495,15 @@ private:
     cudaEvent_t df_join_[2] = {};
     cudaGraphExec_t exec_[strata::kernels::kVerifyMaxT + 1] = {};
     cudaGraphExec_t exec_nr_[strata::kernels::kVerifyMaxT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-vfuse STRATA_VERIFY_NOPICK=1: the window graph without the in-graph greedy pick, for windows whose pick the
+    /// host-side sampler writes anyway (sampled / penalized / biased requests); rec_nopick_ selects it while capturing
+    cudaGraphExec_t exec_np_[strata::kernels::kVerifyMaxT + 1] = {};
+    bool rec_nopick_ = false;
+    /// q4-vfuse STRATA_VERIFY_EARLY_SAMPLE=1: pinned staging of the draft ids + q rows for the host-side sampling, so it
+    /// can be enqueued before the window's one sync (kVerifyMaxT * (1 + kSpecQStride) int32)
+    int32_t* h_spec_pin_ = nullptr;
+#endif
     cudaGraphExec_t commit_exec_ = nullptr;
 
     // mapped staging (host pointer, device alias)
@@ -483,6 +527,17 @@ private:
     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-vfuse2 item 7 (STRATA_Q4_FOLD=1): the commit copies the kept rows of every GDN layer's h / gate / beta here
+    /// (carry_n_ = n_keep, on the device) instead of replaying them; the next window's GDN step replays them first and
+    /// writes the committed state; wait_commit replays a pending carry (flush) so anything outside the verify stream sees
+    /// the committed state. carry_state_: 0 none, 1 a commit's carry is pending, 2 a window consumed it (no commit yet).
+    float *carry_h_ = nullptr, *carry_g_ = nullptr, *carry_b_ = nullptr;
+    int32_t* carry_n_ = nullptr;
+    int carry_state_ = 0;
+    bool fold_on() const;
+    bool flush_carry(std::string& err);
+#endif
     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
     struct FlagSet { uint32_t* flag; uint32_t value; };
     FlagSet flag_sets_[2 * 64 * 2] = {};                          // host-function arguments, one per (layer, group)

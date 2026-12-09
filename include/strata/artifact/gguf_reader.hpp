@@ -362,6 +362,12 @@ public:
     GgufFile& operator=(const GgufFile&) = delete;
 
     const std::vector<TensorInfo>& tensors() const { return tensors_; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// The tensor directory's own count (split.tensors.count adds these up): tensors() may present a fused tensor as
+    /// its two halves (split_fused), so it can be longer.
+    uint64_t raw_tensor_count() const { return raw_tensor_count_; }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const std::map<std::string, MetaValue>& metadata() const { return meta_; }
     uint32_t version() const { return version_; }
     uint64_t data_start() const { return data_start_; }
@@ -440,6 +446,10 @@ private:
         if (version_ != 3)
             throw std::runtime_error("GGUF v" + std::to_string(version_) + ", this reader handles v3");
         const uint64_t n_tensors = c.read<uint64_t>();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        raw_tensor_count_ = n_tensors;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         const uint64_t n_kv = c.read<uint64_t>();
 
         for (uint64_t i = 0; i < n_kv; ++i) {
@@ -477,12 +487,78 @@ private:
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        split_fused();
+    }
+
+    // Qwen4-35B-A3B  ): its converter stores three pairs of projections as one matrix, the rows of the
+    // first then the rows of the second (llama.cpp qwen4exp.cpp `create_merged`: attn_qkv_gate = [qkv | gate],
+    // ssm_beta_alpha = [beta | alpha], hc_{attn,ffn}_down_inject = [down | inject]).  Rows are whole blocks and
+    // contiguous, so each half is the same bytes at an offset: the file is presented with Flash-Next's split names
+    // (two TensorInfos over the fused one's payload) and every reader downstream is unchanged.  A file without the
+    // fused names (Flash-Next) is untouched.
+    void split_fused() {
+        const std::string arch = [&] {
+            const MetaValue* a = get("general.architecture");
+            return a && a->type == MetaType::STRING ? a->s : std::string();
+        }();
+        if (arch != "qwen4exp") return;
+        auto meta_u = [&](const char* key, uint64_t& out) {
+            const MetaValue* v = get(arch + "." + key);
+            if (!v || v->type == MetaType::STRING || v->type == MetaType::ARRAY) return false;
+            out = v->u;
+            return true;
+        };
+        std::vector<TensorInfo> out;
+        out.reserve(tensors_.size() + 160);
+        for (auto& t : tensors_) {
+            const std::string& n = t.name;
+            const char* a_name = nullptr;
+            const char* b_name = nullptr;
+            const char* suffix = nullptr;
+            uint64_t rows_b = 0;
+            if (n.ends_with(".attn_qkv_gate.weight")) {
+                suffix = ".attn_qkv_gate.weight"; a_name = ".attn_qkv.weight"; b_name = ".attn_gate.weight";
+                if (!meta_u("ssm.inner_size", rows_b)) throw std::runtime_error("GGUF: " + n + " needs ssm.inner_size");
+            } else if (n.ends_with(".ssm_beta_alpha.weight")) {
+                suffix = ".ssm_beta_alpha.weight"; a_name = ".ssm_beta.weight"; b_name = ".ssm_alpha.weight";
+                if (t.shape.size() == 2) rows_b = t.shape[1] / 2;
+            } else if (n.ends_with(".hc_attn_down_inject.weight")) {
+                suffix = ".hc_attn_down_inject.weight"; a_name = ".hc_attn_down.weight"; b_name = ".hc_attn_inject.weight";
+                if (!meta_u("hyper_connection.count", rows_b)) throw std::runtime_error("GGUF: " + n + " needs hyper_connection.count");
+            } else if (n.ends_with(".hc_ffn_down_inject.weight")) {
+                suffix = ".hc_ffn_down_inject.weight"; a_name = ".hc_ffn_down.weight"; b_name = ".hc_ffn_inject.weight";
+                if (!meta_u("hyper_connection.count", rows_b)) throw std::runtime_error("GGUF: " + n + " needs hyper_connection.count");
+            }
+            if (!suffix) { out.push_back(std::move(t)); continue; }
+            int be = 0, bb = 0;
+            if (t.shape.size() != 2 || rows_b == 0 || rows_b >= t.shape[1] || !block_geometry(t.type, be, bb) ||
+                t.shape[0] % (uint64_t) be)
+                throw std::runtime_error("GGUF: cannot split fused tensor " + n);
+            const uint64_t row_bytes = t.shape[0] / (uint64_t) be * (uint64_t) bb;
+            const std::string stem = n.substr(0, n.size() - std::strlen(suffix));
+            TensorInfo a = t, b = t;
+            a.name = stem + a_name;
+            a.shape[1] = t.shape[1] - rows_b;
+            b.name = stem + b_name;
+            b.shape[1] = rows_b;
+            b.offset = t.offset + a.shape[1] * row_bytes;
+            out.push_back(std::move(a));
+            out.push_back(std::move(b));
+        }
+        tensors_ = std::move(out);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     }
 
     std::string path_;
     const uint8_t* base_ = nullptr;
     uint64_t size_ = 0, data_start_ = 0, alignment_ = 32;
     uint32_t version_ = 0;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    uint64_t raw_tensor_count_ = 0;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #ifdef _WIN32
     void* file_ = nullptr;
     void* map_ = nullptr;
@@ -580,7 +656,11 @@ private:
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
                                          " of " + std::to_string(n) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            tensors += g.raw_tensor_count();
+#else
             tensors += g.tensors().size();
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         }
         if (total && tensors != total->u)
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +

@@ -250,6 +250,17 @@ fn main() {
             argv.iter().any(|a| a == "--yes" || a == "-y"),
         )),
         "fetch" => fetch(argv),
+        // release verify (scripts/release/verify-tarball.sh): every file the run configs and preparation read, relative
+        // to PREFIX (the unpacked tarball), one "REF <path>" line each; not in the help
+        "release-refs" => match argv.first() {
+            Some(p) => talus_setup::refs::release_refs(std::path::Path::new(p)).map(|r| {
+                for x in r {
+                    println!("REF {x}");
+                }
+                0
+            }),
+            None => Err("release-refs PREFIX".into()),
+        },
         "tui" => {
             let paths = Paths::from_env();
             let err = std::process::Command::new(paths.bin().join("talus-tui"))

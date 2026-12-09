@@ -30,6 +30,9 @@ for t in sh bash env uname awk sed grep cut tr head tail sort df id getent date 
   p=$(command -v "$t") && [ "${p#/}" != "$p" ] && ln -s "$p" "$T/path/$t"
 done
 for t in cc c++ make; do printf '#!/bin/sh\nexit 0\n' > "$T/path/$t"; done
+# a machine without curl (stock Ubuntu 24.04): install.sh would stop at its package step, so a shim stands in.
+# A source install never downloads here (the Rust toolchain and the ROCm SDK are stand-ins too).
+[ -e "$T/path/curl" ] || { printf '#!/bin/sh\nexit 0\n' > "$T/path/curl"; chmod +x "$T/path/curl"; }
 # python3 with venv/ensurepip as far as install.sh's check goes (Debian/Ubuntu split them into python3-venv)
 rm -f "$T/path/python3"
 printf '#!/bin/sh\ncase "$*" in *ensurepip*) exit 0 ;; esac\nexec %s "$@"\n' "$(command -v python3)" > "$T/path/python3"

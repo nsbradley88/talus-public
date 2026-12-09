@@ -48,10 +48,21 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// Phase 1 Lever 1 (STRATA_PLE_WMMA): 128 x 256 x 64K BF16 WMMA GEMM (Y = beta * Y + X . W^T, BF16 in, FP32 out).
+/// T >= 16, N >= 256, K a multiple of 64, ldx / ldw multiples of 8. False off gfx11 or unsupported shapes.
+bool strata_pf_gemm_bf16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
+                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 /// #11: strata_pf_gemm_f16_ld with W given as GGUF Q8_0 blocks, decoded in the GEMM's loader (no dequantized scratch; X.W^T
 /// bitwise the dequant_f16_ld + strata_pf_gemm_f16_ld result). N >= 1024, K a multiple of 64, W 4-byte aligned.
 bool strata_pf_gemm_q8_ld(const uint16_t* X, int64_t ldx, const void* Wq8, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                           float beta, void* stream = nullptr);
+/// talus#103 DS41: the same with W as GGUF Q6_K blocks (bitwise dequant_f16_ld<Q6_K> + strata_pf_gemm_f16_ld). N >= 1024, K a
+/// multiple of 256, W 2-byte aligned.
+bool strata_pf_gemm_q6k_ld(const uint16_t* X, int64_t ldx, const void* Wq6, float* Y, int64_t T, int64_t N, int64_t K,
+                           int64_t ldy, float beta, void* stream = nullptr);
 
 bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,

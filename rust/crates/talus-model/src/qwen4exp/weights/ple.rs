@@ -196,10 +196,22 @@ pub fn ple_probe_decide(rps: f64, explicit: bool) -> i32 {
 /// `PleConsts`: the artifact's own constants, verbatim from the GGUF dump (ngram.cpp `ple_artifact_consts`), not derived:
 /// `head_offsets` is its own metadata array, so deriving it would hide a mismatch; the test checks the two agree.
 pub const PLE_MULT: [u64; 3] = [23703573157769, 20109073645365, 8052911324071];
+#[cfg(feature = "qwen4_35b")]
+pub const PLE_VOCAB: [u64; 16] = [
+    10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223,
+    10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339,
+];
+#[cfg(feature = "qwen4_35b")]
+pub const PLE_OFFSET: [u64; 16] = [
+    0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960,
+    90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747,
+];
+#[cfg(not(feature = "qwen4_35b"))]
 pub const PLE_VOCAB: [u64; 16] = [
     20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077, 20000081,
     20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171,
 ];
+#[cfg(not(feature = "qwen4_35b"))]
 pub const PLE_OFFSET: [u64; 16] = [
     0, 20000003, 40000026, 60000059, 80000106, 100000165, 120000228, 140000297, 160000374,
     180000455, 200000548, 220000655, 240000802, 260000955, 280001114, 300001275,

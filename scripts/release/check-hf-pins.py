@@ -3,6 +3,7 @@
 manifest's size and SHA-256 (the LFS object id) on Hugging Face at the repository's pinned commit (HF_REVISIONS).
 --ranged also downloads the first MiB of each repository's smallest file through /resolve/<commit>/ (and of the
 Flash-Next checkpoint tools/mtp_fetch.py reads). HF_ENDPOINT names a mirror. Exit status 0 = all match."""
+import hashlib
 import json
 import os
 import re
@@ -53,6 +54,9 @@ def main():
             trees[key] = json.load(opener(f"{EP}/api/models/{repo}/tree/{rev}" + (f"/{d}" if d else "")))
         e = next((x for x in trees[key] if x.get("path") == path), None)
         oid = (e or {}).get("lfs", {}).get("oid")
+        if e is not None and oid is None and size <= 1 << 20:
+            # a small file stored in git, not LFS (DeepSeek's 106-byte split stub): hash its bytes at the pinned commit
+            oid = hashlib.sha256(opener(f"{EP}/{repo}/resolve/{rev}/{path}").read()).hexdigest()
         ok = e is not None and e.get("size") == size and oid == sha
         print(("ok  " if ok else "FAIL"), f"{repo}@{rev[:10]} {path} size {(e or {}).get('size')} sha {str(oid)[:12]}")
         bad += not ok

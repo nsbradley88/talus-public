@@ -38,5 +38,10 @@ void quantize_act_native(const float* x, int64_t rows, int64_t cols, void* xa, v
 /// through Alloc's 256-byte takes from a 256-aligned cache slot or cudaMalloc).
 void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-prefill L1e: which K-quant kernels experts_native launches (0 = the shipped ones, 1 = without the activations'
+/// register double buffer; the same bits). -1 (default) = STRATA_PF_KQ_V. For the parity test, which runs both in one process.
+void set_kq_version(int v);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 }  // namespace strata::prefill::fused

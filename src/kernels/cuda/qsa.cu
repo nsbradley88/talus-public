@@ -142,6 +142,36 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     }
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse2 A2 (STRATA_Q4_KVB): kv_append_kernel for n tokens, token j = blockIdx.y (its step and its K / V rows at
+// j times the strides); every store is kv_append_kernel's for that token.
+__global__ void kv_append_steps_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                       int step_stride, const float* __restrict__ kcur,
+                                       const float* __restrict__ vcur, int cur_stride, int kv_heads, int head_dim,
+                                       int page_size, KvHostPools host) {
+    const int j = blockIdx.y;
+    step += (long long) j * step_stride;
+    kcur += (long long) j * cur_stride;
+    vcur += (long long) j * cur_stride;
+    const long long pos = (long long) __ldg(step + kStepPos);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_heads * head_dim) return;
+    const int h = i / head_dim, d = i - h * head_dim;
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
+        v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    }
+    if (host.k_pool != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        host.k_pool[row * head_dim + d] = f16_from_f32(kcur[i]);
+        host.v_pool[row * head_dim + d] = f16_from_f32(vcur[i]);
+    }
+}
+
+#endif
 // ================= 2. indexer_key_append =================
 
 /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
@@ -605,6 +635,23 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     if (stream == nullptr) check_sync("kv_append");
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
+                     int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tok,
+                     const QsaShapes& s, void* stream, const KvHostPools* host) {
+    validate(s, "kv_append (steps)");
+    if (step == nullptr) fail("kv_append (steps): step is null");
+    if (n_tok < 1) return;
+    const long long n = s.n_head_kv * s.head_dim;
+    const dim3 grid((unsigned) grid_for(n, THREADS), (unsigned) n_tok);
+    kv_append_steps_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, step, step_stride, kcur, vcur, cur_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, host ? *host : KvHostPools{});
+    check_launch("kv_append (steps)");
+    if (stream == nullptr) check_sync("kv_append (steps)");
+}
+
+#endif
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");

@@ -244,6 +244,21 @@ private:
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// STRATA_MTP_EXPERTS=native (opt-in, drafter track): the routed experts from <rt>/experts.native.bin in the GGUF's
+    /// own format (tools/mtp_native_experts.py), run by native_expert_grouped instead of the Q2_0 kernels
+    bool native_experts_ = false;
+    int nat_gu_type_ = -1, nat_d_type_ = -1;
+    uint64_t nat_blob_ = 0;
+    uint8_t* nat_xq_ = nullptr;     ///< q8_1 activations of the T rows (native experts)
+    void* nat_scratch_ = nullptr;   ///< native_expert_grouped scratch
+    /// q4-vfuse STRATA_MTP_QFUSE=1 (opt-in, verify-kernel track): the q8_1 images written by their producers (norms, the
+    /// attention gate, the hyper-connection reads) instead of separate quantize launches; qcnt_ = the reads' counters
+    bool qfuse_ = false;
+    unsigned* qcnt_ = nullptr;
+    uint8_t* hq8_ = nullptr;   ///< QFUSE: the q8_1 image of all T * HC hidden-norm columns (the chunk loop reads slices)
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     // Slot drafters borrow immutable weights and head; each still owns its state and scratch.
     bool owns_weights_ = true;
     bool owns_draft_head_ = true;

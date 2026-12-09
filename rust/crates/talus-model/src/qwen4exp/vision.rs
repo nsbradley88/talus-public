@@ -85,6 +85,13 @@ pub fn parse_img_px(v: &str) -> Option<PixelSpec> {
 /// Only a GENI line in the pixel form (`img_px=` key and an `@px` token) carries a frame; a malformed `img_px` = no frame can be
 /// framed (the engine answers ERR and the client's bytes then arrive as lines: documented, the server never sends that).
 pub fn frame_len(line: &str) -> Option<usize> {
+    // T21-U50: `BGENI <slot> ...` (an image request admitted into a batch slot) carries the same frame; it is read as the
+    // GENI line after its slot number (a digit token, skipped below). Qwen4 build only: other engines have no batch images.
+    #[cfg(feature = "qwen4_35b")]
+    let line = match line.strip_prefix('B') {
+        Some(rest) if rest.starts_with("GENI ") => rest,
+        _ => line,
+    };
     if !line.starts_with("GENI ") {
         return None;
     }
@@ -292,6 +299,22 @@ mod tests {
         // the input ends inside a frame: an error (the reader treats it as the end of input)
         let mut short = std::io::BufReader::new(&b"abc"[..]);
         assert!(read_frame("GENI 8 img_px=2x2 @px 1", &mut short).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "qwen4_35b")]
+    fn bgeni_line_carries_the_frame() {
+        assert_eq!(
+            frame_len("BGENI 1 200 img_keys=ab img_px=4x2 @px 1,2,3"),
+            frame_len("GENI 200 img_keys=ab img_px=4x2 @px 1,2,3")
+        );
+        assert!(frame_len("BGENI 1 200 img_keys=ab img_px=4x2 @px 1,2,3").is_some());
+        assert_eq!(frame_len("BGEN 1 200 1,2,3"), None);
+        let mut r: &[u8] = &[7u8; 24][..];
+        let f = read_frame("BGENI 0 9 img_keys=ab img_px=4x2 @px 5", &mut r)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.len(), 24);
     }
 
     #[test]

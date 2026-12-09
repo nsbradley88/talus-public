@@ -22,21 +22,27 @@ namespace strata::arch::qwen4exp {
 inline constexpr const char* kArch = "qwen4exp";
 
 // residual and hyper-connections (fused_gr.cu, ple.cu, prefill)
-inline constexpr int64_t kEmbd = 2560;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // Qwen4-35B-A3B build (core/geometry.hpp, CMake STRATA_GEOMETRY)
+inline constexpr bool kQwen4_35b = true;
+#else
+inline constexpr bool kQwen4_35b = false;
+#endif
+
+inline constexpr int64_t kEmbd = kQwen4_35b ? 2048 : 2560;
 inline constexpr int64_t kHc = 4;
-inline constexpr int64_t kHcLr = 320;
+inline constexpr int64_t kHcLr = kQwen4_35b ? 256 : 320;
 
 // Gated DeltaNet (fused_gdn.cu, native_gdn*.cu, verify_kernels.cu: S = 128; prefill's C/ZV/HV)
 inline constexpr int64_t kSsmState = 128;
 inline constexpr int64_t kSsmKHeads = 16;
-inline constexpr int64_t kSsmVHeads = 48;
+inline constexpr int64_t kSsmVHeads = kQwen4_35b ? 32 : 48;
 inline constexpr int64_t kSsmConv = 4;
-inline constexpr int64_t kSsmValueDim = kSsmState * kSsmVHeads;                         // 6144
-inline constexpr int64_t kSsmConvChannels = 2 * kSsmState * kSsmKHeads + kSsmValueDim;  // 10240
+inline constexpr int64_t kSsmValueDim = kSsmState * kSsmVHeads;                         // 6144 (4096)
+inline constexpr int64_t kSsmConvChannels = 2 * kSsmState * kSsmKHeads + kSsmValueDim;  // 10240 (8192)
 
 // QSA attention and its indexer (qsa_decode_attn.cu / qsa_prompt_attn.cu: HD 256, G 12; qsa_select.cu: 4 x 128,
 // block 4; kv_q4.cu: head_dim 256 exactly)
-inline constexpr int64_t kHead = 24;
+inline constexpr int64_t kHead = kQwen4_35b ? 16 : 24;
 inline constexpr int64_t kHeadKv = 2;
 inline constexpr int64_t kHeadDim = 256;
 inline constexpr int64_t kRot = 64;
@@ -47,12 +53,12 @@ inline constexpr int64_t kIdxTopK = 2048;
 inline constexpr float kRmsEps = 1e-6f;   // every RMSNorm / L2 norm kernel takes this constant
 
 // MoE (native_router.cu 512 -> 10, prefill K = 10, moe_mmq.cu 1280/640, the canonical Q2_0 CPU kernels)
-inline constexpr int64_t kFf = 640;
-inline constexpr int64_t kExpertUsed = 10;
+inline constexpr int64_t kFf = kQwen4_35b ? 512 : 640;
+inline constexpr int64_t kExpertUsed = kQwen4_35b ? 8 : 10;
 inline constexpr int64_t kExpertMax = 512;   // the prefill path's per-expert arrays; pruned variants have fewer
 
 // depth: the only one the qwen4exp path (PLE at layer 1, expert profiles, MTP) has been run at
-inline constexpr int64_t kLayers = 48;
+inline constexpr int64_t kLayers = kQwen4_35b ? 40 : 48;   // trunk; Qwen4-35B's blk.40 is its MTP block
 inline constexpr int64_t kPleLayer = 1;
 inline constexpr int64_t kPleConv = 4;   // the PLE block's causal conv (native_ple_postops.cu)
 

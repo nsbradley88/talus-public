@@ -1677,6 +1677,32 @@ extern "C" {
         vt_ctx: i32,
         stream: tk_stream,
     ) -> tk_status;
+    /// Talus 2.0 vision: `tk_q36_attn_prep` with interleaved M-RoPE (`mrope_tab`: device int32 [cells][3]).
+    pub fn tk_q36_attn_prep_mrope(
+        ctx: *mut tk_ctx,
+        n_tok: i32,
+        qg: *const f32,
+        kx: *const f32,
+        vx: *const f32,
+        qw: *const f32,
+        kw: *const f32,
+        q: *mut f32,
+        gate: *mut f32,
+        kc: *mut c_void,
+        vc: *mut c_void,
+        h: i32,
+        hkv: i32,
+        hd: i32,
+        n_rot: i32,
+        pos0: *const i32,
+        ctx_len: i32,
+        base: f32,
+        eps: f32,
+        vt: *mut c_void,
+        vt_ctx: i32,
+        mrope_tab: *const i32,
+        stream: tk_stream,
+    ) -> tk_status;
     pub fn tk_q36_attn_part(
         ctx: *mut tk_ctx,
         grid_x: i32,
@@ -3755,6 +3781,32 @@ pub struct LibTalusKernels {
         i32,
         tk_stream,
     ) -> tk_status,
+    #[allow(clippy::type_complexity)]
+    pub tk_q36_attn_prep_mrope: unsafe extern "C" fn(
+        *mut tk_ctx,
+        i32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *const f32,
+        *mut f32,
+        *mut f32,
+        *mut c_void,
+        *mut c_void,
+        i32,
+        i32,
+        i32,
+        i32,
+        *const i32,
+        i32,
+        f32,
+        f32,
+        *mut c_void,
+        i32,
+        *const i32,
+        tk_stream,
+    ) -> tk_status,
     pub tk_q36_attn_part: unsafe extern "C" fn(
         *mut tk_ctx,
         i32,
@@ -5235,6 +5287,7 @@ impl LibTalusKernels {
                     tk_q36_gdn_gb2: load_sym(handle, "tk_q36_gdn_gb2")?,
                     tk_q36_gate_rows: load_sym(handle, "tk_q36_gate_rows")?,
                     tk_q36_attn_prep: load_sym(handle, "tk_q36_attn_prep")?,
+                    tk_q36_attn_prep_mrope: load_sym(handle, "tk_q36_attn_prep_mrope")?,
                     tk_q36_attn_part: load_sym(handle, "tk_q36_attn_part")?,
                     tk_q36_attn_merge: load_sym(handle, "tk_q36_attn_merge")?,
                     tk_q36_attn_wmma: load_sym(handle, "tk_q36_attn_wmma")?,
@@ -5509,6 +5562,7 @@ impl LibTalusKernels {
             tk_q36_gdn_gb2,
             tk_q36_gate_rows,
             tk_q36_attn_prep,
+            tk_q36_attn_prep_mrope,
             tk_q36_attn_part,
             tk_q36_attn_merge,
             tk_q36_attn_wmma,
@@ -6152,6 +6206,10 @@ tk_status tk_q36_gate_rows(tk_ctx* ctx, float* sh, const float* gate, int32_t n,
 }
 tk_status tk_q36_attn_prep(tk_ctx* ctx, int32_t n_tok, const float* qg, const float* kx, const float* vx, const float* qw, const float* kw, float* q, float* gate, void* kc, void* vc, int32_t h, int32_t hkv, int32_t hd, int32_t n_rot, const int32_t* pos0, int32_t ctx_len, float base, float eps, void* vt, int32_t vt_ctx, tk_stream stream) {
     (void)ctx; (void)n_tok; (void)qg; (void)kx; (void)vx; (void)qw; (void)kw; (void)q; (void)gate; (void)kc; (void)vc; (void)h; (void)hkv; (void)hd; (void)n_rot; (void)pos0; (void)ctx_len; (void)base; (void)eps; (void)vt; (void)vt_ctx; (void)stream;
+    return TK_OK;
+}
+tk_status tk_q36_attn_prep_mrope(tk_ctx* ctx, int32_t n_tok, const float* qg, const float* kx, const float* vx, const float* qw, const float* kw, float* q, float* gate, void* kc, void* vc, int32_t h, int32_t hkv, int32_t hd, int32_t n_rot, const int32_t* pos0, int32_t ctx_len, float base, float eps, void* vt, int32_t vt_ctx, const int32_t* mrope_tab, tk_stream stream) {
+    (void)ctx; (void)n_tok; (void)qg; (void)kx; (void)vx; (void)qw; (void)kw; (void)q; (void)gate; (void)kc; (void)vc; (void)h; (void)hkv; (void)hd; (void)n_rot; (void)pos0; (void)ctx_len; (void)base; (void)eps; (void)vt; (void)vt_ctx; (void)mrope_tab; (void)stream;
     return TK_OK;
 }
 tk_status tk_q36_attn_part(tk_ctx* ctx, int32_t grid_x, int32_t grid_y, const float* q, const void* kc, const void* vc, const int32_t* pos0, int32_t t0, int32_t h, int32_t hkv, int32_t ctx_len, float scale, int32_t n_chunk, float* pacc, float* pm, float* pl, tk_stream stream) {

@@ -1810,6 +1810,41 @@ pub fn tk_q36_attn_prep(
     }
 }
 
+/// Talus 2.0 vision (Qwen3.8-27B): `tk_q36_attn_prep` with interleaved M-RoPE; `mrope_tab` = device int32 [cells][3].
+#[inline]
+pub fn tk_q36_attn_prep_mrope(
+    ctx: *mut tk_ctx,
+    t_rows: i32,
+    qg: *const f32,
+    kx: *const f32,
+    vx: *const f32,
+    qw: *const f32,
+    kw: *const f32,
+    q: *mut f32,
+    gate: *mut f32,
+    kc_f16: *mut c_void,
+    vc_f16: *mut c_void,
+    h_q: i32,
+    h_kv: i32,
+    hd: i32,
+    n_rot: i32,
+    pos0: *const i32,
+    ctx_cap: i32,
+    rope_base: f32,
+    eps: f32,
+    vt_f16: *mut c_void,
+    vt_ctx: i32,
+    mrope_tab: *const i32,
+    stream: tk_stream,
+) -> tk_status {
+    unsafe {
+        (lib().tk_q36_attn_prep_mrope)(
+            ctx, t_rows, qg, kx, vx, qw, kw, q, gate, kc_f16, vc_f16, h_q, h_kv, hd, n_rot, pos0,
+            ctx_cap, rope_base, eps, vt_f16, vt_ctx, mrope_tab, stream,
+        )
+    }
+}
+
 #[inline]
 pub fn tk_q36_attn_part(
     ctx: *mut tk_ctx,

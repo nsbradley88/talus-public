@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# STRATA_SPEC_COST_FIXED (fixed window-cost table): Qwen4-35B builds only; off in the default build
+qwen4_35b = []
+
 [dependencies]
 talus-core-api = { workspace = true }
 hip-sys = { workspace = true }

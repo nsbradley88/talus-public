@@ -117,7 +117,7 @@ pub fn disk_need(models: &[(&ModelInstall, Choices)], models_dir: &Path) -> Disk
         }
         let prepped = match m.prep {
             crate::manifest::Prep::None => true,
-            crate::manifest::Prep::FlashNextPack => {
+            crate::manifest::Prep::FlashNextPack | crate::manifest::Prep::Qwen4Pack => {
                 dir.join("pack/native_experts.txt").exists()
                     && (!c.drafters || dir.join("mtp/rt/experts.bin").exists())
             }

@@ -134,6 +134,12 @@ void force_token(int32_t* tok, const int32_t* force, int j, void* stream);
 /// row 0).  Graph-capturable: the row is read on the device.
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-vfuse STRATA_MTP_QFUSE: copy_row_to_first, and row *row_dev of the q8_1 image `q8_1` (q8_row_bytes a row, a
+/// multiple of 4) to its row 0, in the same launch.
+void copy_row_to_first_q8(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
+                          uint8_t* q8_1, int64_t q8_row_bytes, void* stream);
+#endif
 /// dst row i = src row ids[i] (row_bytes each, multiple of 16), for n rows.
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 /// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
@@ -168,4 +174,29 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-vfuse2 item 7 (STRATA_Q4_FOLD): the commit's GDN state replay moved into the next window.
+/// gdn_step_fold: gdn_step_norm_multi's STRATA_GDN_SPLIT=1 window step (outputs, n_tok - t_out_begin >= 2, no self-commit)
+/// that first replays *carry_n carry rows (the previous window's kept rows), writes that committed state, then steps the
+/// window's rows from it - bitwise [the commit's replay, then the step]. Returns false (nothing launched) outside that case.
+bool gdn_step_fold(float* state, const float* h, int conv_channels, const float* gate, const float* beta, const float* z,
+                   const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok, void* stream, int t_out_begin,
+                   void* xq_out, const float* carry_h, const float* carry_g, const float* carry_b,
+                   const int32_t* carry_n);
+/// the commit's split replay on the carry rows of one layer (*carry_n rows, at most n_max), state written if *carry_n > 0
+void gdn_carry_replay(float* state, const float* carry_h, int conv_channels, const float* carry_g, const float* carry_b,
+                      int h_k, int h_v, int n_max, const int32_t* carry_n, void* stream);
+/// gdn_carry_replay for n_layers layers in one launch (layer i at i times the strides)
+void gdn_carry_replay_layers(float* state, int64_t state_stride, const float* carry_h, int64_t h_stride,
+                             const float* carry_g, const float* carry_b, int64_t gb_stride, int conv_channels, int h_k,
+                             int h_v, int n_max, int n_layers, const int32_t* carry_n, void* stream);
+/// gdn_conv_commit for n_layers layers in one launch (the conv part of gdn_commit_layers)
+void gdn_conv_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
+                            int conv_channels, int n_layers, const int32_t* n_keep, void* stream);
+/// rows [0, *n_keep) of n_layers layers' h / gate / beta into the carry buffers (same strides), *carry_n = *n_keep
+void gdn_carry_copy(const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride, float* carry_h,
+                    float* carry_g, float* carry_b, int conv_channels, int h_v, int n_max, int n_layers,
+                    const int32_t* n_keep, int32_t* carry_n, void* stream);
+
+#endif
 }  // namespace strata::kernels

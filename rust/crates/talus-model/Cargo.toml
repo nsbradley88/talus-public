@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Qwen4-35B-A3B geometry  ): pairs with libtalus_kernels built with -DSTRATA_GEOMETRY=qwen4_35b
+qwen4_35b = ["talus-gguf/qwen4_35b", "talus-text/qwen4_35b", "talus-spec/qwen4_35b"]
+
 [dependencies]
 talus-core-api = { workspace = true }
 hip-sys = { workspace = true }
@@ -13,9 +17,18 @@ talus-kernels-sys = { workspace = true }
 talus-kernels = { workspace = true }
 talus-gguf = { workspace = true }
 talus-mem = { workspace = true }
+talus-xstore = { path = "../talus-xstore" }
 talus-spec = { workspace = true }
 talus-text = { workspace = true }
 talus-state = { workspace = true }
 talus-cluster = { workspace = true }
+# DeepSeek V4.1 chat encoding (MIT, DeepSeek): core from crates.io, encoding vendored without `tokenizers`
+deepseek-recipe-core = "=0.2.0"
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+deepseek-recipe-encoding = { path = "../../third_party/deepseek-recipe-encoding" }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
 
 

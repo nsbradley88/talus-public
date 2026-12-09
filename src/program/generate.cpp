@@ -65,6 +65,9 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/core/q4_dflash.hpp"
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -142,6 +145,32 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); }   /
 #include <vector>
 
 namespace {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-prefill HWM zero (STRATA_Q4_KV_HWM=1, opt-in): a bound on the K/V cells written since the last session_zero of the
+// serve session. A GEN request can write cells [0, ids + max_new + 256) at most (the 256: speculative rows, as kvg_trim's
+// margin); a serve-path session_zero clears only that prefix of the identity-mapped pools (the cells past it are still
+// zero: the memory ends identical to a full clear); after it the bound is the largest of the requests parsed since the
+// previous zero (the current one and any read ahead), or unknown when none was (a path that bypasses this parse). -1 =
+// unknown: a full clear (also the start, before any GEN: warm-ups may have written anywhere). It can only over-clear.
+int64_t g_q4_kv_hwm = -1, g_q4_kv_pend = 0;
+bool g_q4_kv_fresh = false;
+bool q4_kv_hwm_on() { static const bool on = [] { const char* v = std::getenv("STRATA_Q4_KV_HWM"); return v != nullptr && v[0] == '1'; }(); return on; }
+void q4_kv_request(int64_t n_ids, int64_t max_new, int64_t max_context) {
+    if (!q4_kv_hwm_on()) return;
+    const int64_t req = std::min<int64_t>(max_context, n_ids + max_new + 256);
+    g_q4_kv_pend = std::max(g_q4_kv_pend, req);
+    g_q4_kv_fresh = true;
+    if (g_q4_kv_hwm >= 0) g_q4_kv_hwm = std::max(g_q4_kv_hwm, req);
+}
+void q4_kv_zero_pre(strata::core::SessionState& s) { s.kv_zero_cells = q4_kv_hwm_on() ? g_q4_kv_hwm : -1; }
+void q4_kv_zero_post(strata::core::SessionState& s) {
+    s.kv_zero_cells = -1;
+    if (!q4_kv_hwm_on()) return;
+    g_q4_kv_hwm = g_q4_kv_fresh ? g_q4_kv_pend : -1;
+    g_q4_kv_pend = 0;
+    g_q4_kv_fresh = false;
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
 // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
@@ -591,6 +620,10 @@ struct Options {
     std::string window_hashes;
     /// Plan v0.3 P6: the MTP draft layer's runtime directory (tools/mtp_rt.py); drafts come from it.
     std::string mtp;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// Talus 2.0: Qwen4-35B-A3B DFlash2 block-parallel drafter directory (config.json + model.safetensors).
+    std::string dflash;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
@@ -1906,6 +1939,18 @@ static bool qwen4exp_p1_on() {
 }
 // ---- qwen4exp-p1 end ----
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+static int g_df2prof_kind = 0;   // TALUS_Q4_DFLASH_PROF: 1 = the last window came from the suffix lookup
+static int g_df2prof_tmtp = 0;   // TALUS_Q4_DFLASH_PROF: the last window's neural-draft rows + 1
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+// The draft layer the disk session (slot save / restore) carries: Qwen4 without the MTP drafter (no --mtp: DFlash2
+// loaded, or setup's drafters off) has no draft layer, and the session file then has none (pointer overloads); with
+// --mtp the MTP state as before, so the MTP file is unchanged. Elsewhere the MTP state as before.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#define Q4_SESSION_DRAFT (!o.mtp.empty() ? &mtp.kv_state() : nullptr)
+#else
+#define Q4_SESSION_DRAFT mtp.kv_state()
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 static int qwen4exp_engine_main(int argc, char** argv) {
     // ---- qwen4exp-r1 begin ----
     // Declared first, so destroyed last: what Rust allocated for this run's C++ objects (the expert cache arena, the
@@ -2204,6 +2249,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        else if (a == "--dflash" || a == "--dflash-model") o.dflash = next(a.c_str());
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -2370,6 +2418,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         cudaDeviceProp ad{};
         if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess) {
             strata::core::apply_arch_defaults(ad.gcnArchName);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            strata::core::apply_qwen4_prefill_defaults(ad.gcnArchName);   // q4-prefill C3 (Qwen4 build only)
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             // On gfx1151 the hyper-connection down + inject projections of prompt chunks of STRATA_PF_SWITCH_MIN_T+ tokens
             // run as one WMMA GEMM (STRATA_PF_HCDOWN) for prompts of STRATA_PF_HCDOWN_MIN+ tokens (default 16384) by default
             // (`auto`). It rounds differently from hipBLASLt (not bitwise; see docs/RESULTS.md). Shorter prompts keep the
@@ -2703,6 +2755,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (o.dflash.empty()) {
+        const char* env_df = std::getenv("STRATA_Q4_DFLASH");
+        if (!env_df || !env_df[0]) env_df = std::getenv("TALUS_Q4_DFLASH");
+        if (env_df && env_df[0]) o.dflash = env_df;
+    }
+    if (!o.dflash.empty()) {
+        o.mtp.clear();
+        int max_t = 8;
+        if (const char* e = std::getenv("TALUS_Q4_DFLASH_MAX_T"); e && e[0]) {
+            max_t = std::max(2, std::min(8, std::atoi(e)));
+        }
+        o.spec = max_t;
+        o.mtp_max_t = max_t;
+        double min_p = 0.5;
+        if (const char* e = std::getenv("TALUS_Q4_DFLASH_MIN_P"); e && e[0]) {
+            min_p = std::max(0.0, std::min(1.0, std::atof(e)));
+        }
+        o.spec_min_p = min_p;
+        // prompt-cache reuse stays on: Q4DFlash::on_resume limits draft attention to the rows its ring holds
+    }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -3598,6 +3672,28 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         ss.ple.consts = strata::kernels::ple_artifact_consts();
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // q4-prefill L1b (c), opt-in STRATA_Q4_PLE_READERS=N (2..4): N - 1 more direct readers of the same table share the first
+        // chunk's gather (each its own issuing threads, no row cache); the same rows, the same bytes
+        if (const char* rv = std::getenv("STRATA_Q4_PLE_READERS"); rv != nullptr && ple_table.mode() == strata::kernels::PleIo::Direct &&
+                                                                  !ple_table.rust()) {
+            static std::vector<std::unique_ptr<strata::kernels::PleTable>> q4_readers;
+            const int nr = std::clamp(std::atoi(rv), 1, 4);
+            strata::kernels::PleIoOptions xio = pio;
+            xio.cache_rows = 0;
+            xio.keepalive_ms = 0;
+            std::vector<strata::kernels::PleTable*> ptrs;
+            for (int k = 1; k < nr; ++k) {
+                auto t = std::make_unique<strata::kernels::PleTable>();
+                std::string e2;
+                if (!t->open(o.ple_gguf, e2, xio)) { std::fprintf(stderr, "talus: STRATA_Q4_PLE_READERS: reader %d: %s (one reader)\n", k, e2.c_str()); ptrs.clear(); break; }
+                ptrs.push_back(t.get());
+                q4_readers.push_back(std::move(t));
+            }
+            if (!ptrs.empty()) std::fprintf(stderr, "talus: STRATA_Q4_PLE_READERS=%d: a prompt chunk's PLE rows read by %zu readers\n", nr, ptrs.size() + 1);
+            strata::prefill::q4_set_ple_readers(std::move(ptrs));
+        }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         ss.ple.token = &ss.ple_token;
         ss.ple.prev = ss.ple_prev;
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
@@ -4758,6 +4854,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     fit = b;
                     break;
                 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                u->kv_zero_cells = -1;
+#endif  // T21-U50
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
             }
@@ -4823,7 +4922,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
+#else   // T21-U50
+                const int batch_max_d = std::max(1, std::min(o.spec - 1, 3));
+                d->set_max_drafts(batch_max_d);   // T21-U50 Phase 3: adaptive multi-draft (up to 3 drafts/slot)
+#endif  // T21-U50
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -4861,6 +4965,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
     qwen4exp_p1::print_native_hash(wt, &native_head, nullptr, "head");   // qwen4exp-p1: TALUS_FN_P1_HASH=1
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    strata::core::Q4DFlash dflash;
+    if (!o.dflash.empty()) {
+        if (!dflash.load(o.dflash, strata::core::native_embed(), &native_head, err)) {
+            std::fprintf(stderr, "talus generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     float* d_logits = nullptr;
     if (cudaMalloc(&d_logits, (size_t) n_vocab * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -7599,6 +7712,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         // neither fires, plain one-token-per-round decoding - slower, never wrong: the verify window still
         // confirms every emitted token against the real model regardless of where the draft came from.
         const bool use_mtp = !o.mtp.empty();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const bool use_dflash = dflash.loaded();
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         // STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
         // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
@@ -8076,6 +8192,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (!sp.init(wt, g, ss, prefill_src, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes,
                          o.prefill_head_alias))
                 return err.find("do not fit") != std::string::npos ? 2 : 1;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (use_dflash) {
+                sp.set_dflash_taps(dflash.prefill_taps(), dflash.tap_layers(), dflash.prefill_tap_cap(),
+                    [&](int n_rows, int64_t p0, void* st, std::string& e) -> bool {
+                        return dflash.inject_prefill(n_rows, p0, (cudaStream_t) st, e);
+                    });
+            }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             return 0;
         };
         static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
@@ -8405,8 +8529,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (use_dflash) ver.set_dflash_taps(dflash.verify_taps(), dflash.tap_layers());
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+        const int ver_max_t = batch_mtp
+            ? std::min<int>(strata::kernels::kVerifyMaxTCopy16,
+                            std::max<int>(strata::kernels::kVerifyMaxTBase, o.batch * std::min<int>(std::max(o.spec, 2), 4)))
+            : std::max(o.spec, o.batch);
+#endif  // T21-U50
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                       batch_mtp ? strata::kernels::kVerifyMaxTBase : std::max(o.spec, o.batch), err) ||
+#else   // T21-U50
+                      ver_max_t, err) ||
+#endif  // T21-U50
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "talus serve: %s\n", err.c_str());
@@ -8903,8 +9040,19 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                        ") - a GPU hang; on Windows the driver is then reset";
             return false;
         };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // q4-prefill (STRATA_Q4_CKPT_ASYNC=1, opt-in): the prompt-end checkpoint taken as a device snapshot whose copy to host
+        // overlaps the first tokens; it joins `checks` (through the parts path, the same bytes) before this request's DONE
+        // or before any other checkpoint is taken, whichever comes first, so the cache's order is the synchronous one
+        strata::core::CheckpointSnap q4_snap;
+        int64_t q4_snap_L = -1;
+        std::function<bool()> q4_ckpt_finalize;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (q4_ckpt_finalize && !q4_ckpt_finalize()) return false;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (p5_hooks.checkpoint != nullptr) {   // ---- qwen4exp-p5: the Rust host owns the checkpoints
                 char why[512] = "";
                 const int ok = p5_hooks.checkpoint(p5_hooks.user, cur.data(), cur.size(), L, as_tail ? 1 : 0, why,
@@ -8976,6 +9124,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return true;
         };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        q4_ckpt_finalize = [&]() -> bool {
+            if (!q4_snap.pending) return true;
+            std::vector<ConvCheckpoint> parts(1);
+            std::string e;
+            if (!strata::core::conversation_checkpoint_from_snap(parts[0], q4_snap, e)) {
+                ckpt_why = ": " + e;
+                return false;
+            }
+            return checkpoint_at(q4_snap_L, &parts, false);
+        };
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
@@ -10330,8 +10490,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         struct BSlot {
             bool active = false, stop = false;
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             std::array<int32_t, strata::kernels::kVerifyMaxTBase> draft{}; ///< the slot's next MTP proposal
+#else   // T21-U50
+            std::array<int32_t, strata::kernels::kVerifyMaxTBase> draft{}; ///< the slot's next MTP proposals
+#endif  // T21-U50
             bool draft_ready = false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+            int draft_n = 0;               ///< number of valid drafts in `draft[0..draft_n)`
+#endif  // T21-U50
             int64_t p = 0;                 ///< its position
             int64_t produced = 0, max_new = 0;
             Clock::time_point t0;
@@ -10358,7 +10525,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
         int64_t bt_miss0 = 0, bt_hits0 = 0, bt_pcie0 = 0;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
         int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0;   // bt_accepted: --batch-mtp proposals taken
+#else   // T21-U50
+        int64_t bt_windows = 0, bt_rows = 0, bt_tokens = 0, bt_accepted = 0, bt_offered = 0;   // bt_accepted/bt_offered: --batch-mtp proposals
+#endif  // T21-U50
         // per stage (0 = CUDA0's verifier): the GPU-reach wait and pool time when the timed windows began; and the routed
         // (token, expert) entries the CPU and the PCIe share had served by then (bt_hits0 holds the VRAM entries)
         std::vector<double> bt_stage_wait0, bt_stage_pool0;
@@ -10388,6 +10559,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             in_lines.pop_front();
             return true;
         };
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
             const int64_t upto = (int64_t) ids.size();
@@ -10472,27 +10644,161 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             }
             return true;
         };
+#else   // T21-U50
+        // the session a request just left behind (its prompt) -> slot b's sessions, on every stage.  T21-U50: direct
+        // device-to-device copies of the resident QSA / GDN / PLE buffers (no host bounce; conversation_*_copy_d2d fall
+        // back to save + restore for host-streamed K/V), in the base order: the state first (its restore writes the
+        // index's spare row from the running block), then the K/V, whose copy includes that spare row and so decides it
+        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            const int64_t upto = (int64_t) ids.size();
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
+                strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
+                strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (!vk.wait_commit(e)) return false;
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
+                if (!strata::core::conversation_state_copy_d2d(from, to, g, ids, nullptr, e)) return false;
+                for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                    if (!strata::core::conversation_kv_copy_d2d(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
+                                                                g, upto, true, nullptr, e))
+                        return false;
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
+            }
+            if (batch_mtp) {
+                // Admission first builds the solo draft KV; copy it into the slot before drafting (on the drafter's device)
+                const strata::core::OnDevice on_mtp(mtp.device());
+                if (!mtp.idle(e) || !slot_mtp[(size_t) b]->idle(e) ||
+                    !strata::core::conversation_kv_copy_d2d(mtp.kv_state(), slot_mtp[(size_t) b]->kv_state(),
+                                                            draft_geometry, upto, false, nullptr, e) ||
+                    cudaDeviceSynchronize() != cudaSuccess)
+                    return false;
+                slot_mtp[(size_t) b]->set_prompt_len(upto);
+            }
+            return true;
+        };
+        // slot b's sessions -> the main ones (the reverse of copy_to_slot): a request that continues the
+        // conversation an idle slot holds reads on from there.  Every stage, the same calls, the same order as above.
+        // `at`: one of the slot's checkpoints - only the K/V up to it is copied and its state restored instead
+        auto copy_from_slot = [&](int b, const ConvCheckpoint* at, std::string& e) -> bool {
+            const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                strata::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                if (!vk.wait_commit(e)) return false;
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+                if (at != nullptr) {
+                    if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e))
+                        return false;
+                } else if (!strata::core::conversation_state_copy_d2d(from, to, g, bs[(size_t) b].ids, nullptr, e)) {
+                    return false;
+                }
+                for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                    if (!strata::core::conversation_kv_copy_d2d(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
+                                                                g, upto, true, nullptr, e))
+                        return false;
+                if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+            }
+            if (batch_mtp) {
+                // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
+                const strata::core::OnDevice on_mtp(mtp.device());
+                if (!slot_mtp[(size_t) b]->idle(e) || !mtp.idle(e) ||
+                    !strata::core::conversation_kv_copy_d2d(slot_mtp[(size_t) b]->kv_state(), mtp.kv_state(),
+                                                            draft_geometry, upto, false, nullptr, e) ||
+                    cudaDeviceSynchronize() != cudaSuccess)
+                    return false;
+                mtp.set_prompt_len(upto);
+            }
+            return true;
+        };
+#endif  // T21-U50
         auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
             int S = 0;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             int rows[strata::kernels::kVerifyMaxTBase] = {};
             int32_t tok[strata::kernels::kVerifyMaxTBase] = {}, outb[strata::kernels::kVerifyMaxTBase] = {};
             int64_t pos[strata::kernels::kVerifyMaxTBase] = {};
             int first[strata::kernels::kVerifyMaxTBase] = {}, active[strata::kernels::kVerifyMaxTBase] = {};
+#else   // T21-U50
+            int rows[strata::kernels::kVerifyMaxT] = {};
+            int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
+            int64_t pos[strata::kernels::kVerifyMaxT] = {};
+            int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {}, group_len[strata::kernels::kVerifyMaxT] = {};
+#endif  // T21-U50
             static size_t next_slot = 0;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             // Each MTP slot uses two rows; rotate slots when more than four are active.
+#else   // T21-U50
+            // T21-U50 Phase 3: adaptive drafts per slot based on active slot count A_all and window row cap.
+            static const int d2_cap = [] {
+                const char* v = std::getenv("STRATA_BATCH_MTP_D2");
+                return v != nullptr ? std::max(1, std::min(3, std::atoi(v))) : 2;
+            }();
+            static const int d4_cap = [] {
+                const char* v = std::getenv("STRATA_BATCH_MTP_D4");
+                return v != nullptr ? std::max(1, std::min(3, std::atoi(v))) : 2;
+            }();
+            int A_all = 0;
+            for (const BSlot& b : bs) if (b.active) ++A_all;
+            if (A_all == 0) return true;
+            const int row_cap = std::min<int>(ver_max_t, strata::kernels::kVerifyMaxTCopy16);
+            const int max_d_spec = std::max(1, std::min(o.spec - 1, 3));
+            const int target_D = !batch_mtp ? 0
+                : A_all == 1 ? max_d_spec
+                : A_all == 2 ? std::min(max_d_spec, d2_cap)
+                : A_all == 3 ? std::min(max_d_spec, std::min(d2_cap, row_cap / 3 - 1))
+                : std::min(max_d_spec, std::min(d4_cap, std::max(1, row_cap / std::max(A_all, 1) - 1)));
+            // Canonical ascending slot order whenever all active slots fit in one window (avoids redundant graph captures).
+            const bool all_fit = A_all * (1 + target_D) <= row_cap;
+            const size_t start_off = all_fit ? 0 : next_slot;
+#endif  // T21-U50
             int A = 0;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxTBase; ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (bs[(size_t) b].active) {
                     first[A] = S;
                     active[A++] = b;
+#else   // T21-U50
+            for (size_t offset = 0; offset < bs.size(); ++offset) {
+                const int b = (int) ((start_off + offset) % bs.size());
+                if (!bs[(size_t) b].active) continue;
+                const BSlot& sl = bs[(size_t) b];
+                int d = 0;
+                if (batch_mtp) {
+                    if (!sl.draft_ready) {
+                        err = "batch MTP: a live slot has no draft";
+                        return false;
+                    }
+                    const int room = (int) std::max<int64_t>(0, o.max_context - sl.p - 1);
+                    d = std::min({target_D, sl.draft_n, room});
+                }
+                if (S + 1 + d > row_cap) break;
+                first[A] = S;
+                group_len[A] = 1 + d;
+                active[A++] = b;
+                rows[S] = b;
+                tok[S] = sl.x;
+                pos[S] = sl.p;
+                ++S;
+                for (int j = 0; j < d; ++j) {
+#endif  // T21-U50
                     rows[S] = b;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                     tok[S] = bs[(size_t) b].x;
                     pos[S] = bs[(size_t) b].p;
+#else   // T21-U50
+                    tok[S] = sl.draft[(size_t) j];
+                    pos[S] = sl.p + 1 + j;
+#endif  // T21-U50
                     ++S;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                     if (batch_mtp) {
                         rows[S] = b;
                         if (!bs[(size_t) b].draft_ready) {
@@ -10503,9 +10809,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         pos[S] = bs[(size_t) b].p + 1;
                         ++S;
                     }
+#endif  // T21-U50
                 }
             }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+#else   // T21-U50
+            if (!all_fit && batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+#endif  // T21-U50
             if (S == 0) return true;
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
@@ -10557,14 +10868,36 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             } adapt_run;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
+#else   // T21-U50
+            // Accept longest matching draft prefix 1..group_len[a] per slot.
+#endif  // T21-U50
             std::vector<int> keep(bs.size(), 0);
             for (int a = 0; a < A; ++a) {
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 const int b = active[a], i = first[a];
+#else   // T21-U50
+                const int b = active[a], i = first[a], gl = group_len[a];
+#endif  // T21-U50
                 const BSlot& sl = bs[(size_t) b];
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
                 keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
                           sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
+#else   // T21-U50
+                int k = 1;
+                if (batch_mtp && !sl.stop && gl > 1) {
+                    const int max_k = (int) std::min<int64_t>({(int64_t) gl, sl.max_new - sl.produced, o.max_context - sl.p - 1});
+                    while (k < max_k) {
+                        const int32_t y = outb[i + k - 1];
+                        if (std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end()) break;
+                        if (y != tok[i + k]) break;
+                        ++k;
+                    }
+                }
+                keep[b] = k;
+#endif  // T21-U50
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
@@ -10578,12 +10911,19 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                bt_offered += group_len[a] - 1;
+#endif  // T21-U50
             }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+#else   // T21-U50
+                for (int r = first[t]; r < first[t] + group_len[t]; ++r) nf = nf || ver.nonfinite_in(r);
+#endif  // T21-U50
                 if (nf) {
                     std::fprintf(stderr, "talus batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -10614,12 +10954,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 if (batch_mtp && sl.active) {
                     // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                     // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
                     // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+#else   // T21-U50
+            }
+            std::fflush(stdout);
+            if (batch_mtp) {
+                // T21-U50 Phase 3: run per-slot MTP drafting concurrently across active slots' private streams
+                // (overlapping both with each other and with ver.commit_slot_prefixes async on cs_).
+                std::vector<int> dt_idx;
+                for (int t = 0; t < A; ++t)
+                    if (bs[(size_t) active[t]].active) dt_idx.push_back(t);
+                const size_t n_draft = dt_idx.size();
+                if (n_draft > 0) {
+#endif  // T21-U50
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
                                         2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
@@ -10628,11 +10982,55 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                                     sl.draft.data(), err)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
+#else   // T21-U50
+                    const int max_d = std::max(1, target_D);
+                    std::vector<std::string> d_err(n_draft);
+                    std::vector<bool> d_ok(n_draft, true);
+                    auto run_one_draft = [&](size_t idx) {
+                        const int t = dt_idx[idx];
+                        const int b = active[t];
+                        BSlot& sl = bs[(size_t) b];
+                        const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
+                        const int gl = group_len[t];
+                        int nd = 0;
+                        slot_mtp[(size_t) b]->set_max_drafts(max_d);
+                        if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
+                                            ver.final_R_all() + (size_t) first[t] * stride,
+                                            (size_t) gl * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                            slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
+                            !slot_mtp[(size_t) b]->draft(gl, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                        sl.draft.data(), d_err[idx], nullptr, 0.0f, &nd)) {
+                            d_ok[idx] = false;
+                            return;
+                        }
+                        sl.draft_n = nd;
+                        sl.draft_ready = nd > 0;
+                    };
+                    if (n_draft == 1) {
+                        run_one_draft(0);
+                    } else {
+                        std::vector<std::thread> ths;
+                        ths.reserve(n_draft - 1);
+                        for (size_t idx = 1; idx < n_draft; ++idx) ths.emplace_back(run_one_draft, idx);
+                        run_one_draft(0);
+                        for (auto& th : ths) th.join();
                     }
+                    for (size_t idx = 0; idx < n_draft; ++idx) {
+                        if (!d_ok[idx]) {
+                            const int b = active[dt_idx[idx]];
+                            std::printf("ERR batch MTP slot %d: %s\n", b, d_err[idx].c_str());
+                            return false;
+                        }
+#endif  // T21-U50
+                    }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                     sl.draft_ready = true;
+#endif  // T21-U50
                 }
             }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
             std::fflush(stdout);
+#endif  // T21-U50
             bt_emit += msd(w2, Clock::now());
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
@@ -10685,12 +11083,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const std::string pr = (k == 0 ? ver : stages[k - 1]->ver).profile_report();
                     if (!pr.empty()) std::fprintf(stderr, "strata batch GPU stages, stage %zu (ms/window):%s\n", k + 1, pr.c_str());
                 }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
+#else   // T21-U50
+                if (batch_mtp)
+#endif  // T21-U50
                     std::fprintf(stderr, "talus batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                                  (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
                                  100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+#else   // T21-U50
+                                 (long long) bt_accepted, (long long) bt_offered,
+                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_offered, 1));
+#endif  // T21-U50
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
+#else   // T21-U50
+                bt_windows = bt_rows = bt_tokens = bt_accepted = bt_offered = bt_adapt_rounds = bt_adapt_swaps = 0;
+#endif  // T21-U50
             }
             return true;
         };
@@ -11055,6 +11466,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (use_dflash && !dflash.inject_verify(T, q, ver.stream(), e)) return false;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     q += T;
                     pp_reached = q;
                     pp_exact = true;
@@ -11090,7 +11504,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out->max_context = o.max_context;
                 out->spec = S;
                 out->mtp_max_t = S_mtp;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                out->use_mtp = (use_mtp || use_dflash) ? 1 : 0;
+#else
                 out->use_mtp = use_mtp ? 1 : 0;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 out->suffix_draft = o.suffix_draft;
                 out->lookup_chain = o.lookup_chain;
                 out->lookup_chain_min = o.lookup_chain_min;
@@ -11107,6 +11525,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out->message_checkpoint_env = (mce != nullptr && std::atoi(mce) != 0) ? 1 : 0;
                 out->n_eos = std::min<size_t>(o.eos_ids.size(), 16);
                 for (size_t i = 0; i < out->n_eos; ++i) out->eos_ids[i] = o.eos_ids[i];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                out->prefill_chunk = o.prefill_chunk;   // q4-prefill: the Rust loop's cut plan reads with this chunk
+#endif
             };
             serve_ctx.set_busy = [&](int busy) {
                 if (busy != 0) {
@@ -11265,7 +11686,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             strata::core::SavedConversation meta;
                             std::vector<strata::core::SessionKvSource> sources;
                             blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                            if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
+                            if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, Q4_SESSION_DRAFT,
                                                                              err)) {
                                 refuse(err, strata::core::SessionError::io);
                                 return 0;
@@ -11308,7 +11729,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                 return false;
                             };
                             if (!strata::core::conversation_session_read_limits(
-                                    limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                                    limits, ss, g, Q4_SESSION_DRAFT, (uint64_t) o.max_context,
                                     (uint64_t) std::max(o.prompt_cache, 1), err)) {
                                 refuse(err, strata::core::SessionError::io);
                                 return 0;
@@ -11324,7 +11745,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         }
                         const double read_ms = ms();
                         blocking("validate", bytes);
-                        if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) {
+                        if (!strata::core::conversation_snapshot_validate(image, ss, g, Q4_SESSION_DRAFT, err)) {
                             refuse(err);
                             return 0;
                         }
@@ -11335,7 +11756,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         conversations.take_reuse();
                         live_ok = false;
                         blocking("transfer", bytes);
-                        if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
+                        if (strata::core::conversation_snapshot_restore(image, ss, g, Q4_SESSION_DRAFT, err) !=
                             strata::core::ConversationRestore::restored) {
                             std::fprintf(stderr, "talus serve: session restore %s: transfer failed: %s\n", path.c_str(),
                                          err.c_str());
@@ -11360,7 +11781,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::fprintf(stderr, "talus serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                      "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                      ms(), read_ms);
-                        std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
+    #if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (dflash.loaded()) dflash.forget();   // a disk session: the drafter's ring never followed it
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+                    std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
                     }
                     std::fflush(stdout);
                     return 0;
@@ -11372,6 +11796,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                                           size_t n_bias, int64_t* out_resume, int64_t* out_read_from,
                                           int* out_resumed_from0, int64_t* out_reread_to, int64_t* out_pin_at,
                                           int64_t* out_resumed_checkpoint) -> int {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                req_pin = strata::program::qwen4_snap_cut(req_pin);   // q4-prefill A': a pin lands on the cut grid
+#endif
                 cur.assign(ids, ids + n_ids);
                 const int64_t n = (int64_t) cur.size();
                 const bool keep_imgs = rust_images_set;   // w3 rust-port S12-v: set_images ran for this request
@@ -11545,7 +11972,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     }
                     resumed_checkpoint = from_live ? 0 : resume;
                     if (resume == 0) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                        q4_kv_zero_pre(ss);
                         strata::core::session_zero(ss, g, nullptr, main_cs);
+                        q4_kv_zero_post(ss);
+#else
+                        strata::core::session_zero(ss, g, nullptr, main_cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                         cudaStreamSynchronize(main_stream);
                         checks.clear();
                     } else if (!from_live) {
@@ -11554,7 +11987,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         if (c != nullptr) c->used = ++check_clock;
                         static const bool reread = std::getenv("STRATA_CKPT_REREAD") != nullptr;
                         if (reread && c != nullptr) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                            q4_kv_zero_pre(ss);
                             strata::core::session_zero(ss, g, nullptr, main_cs);
+                            q4_kv_zero_post(ss);
+#else
+                            strata::core::session_zero(ss, g, nullptr, main_cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                             cudaStreamSynchronize(main_stream);
                             reread_to = resume;
                             std::fprintf(stderr, "talus serve: STRATA_CKPT_REREAD: reading %lld tokens again instead of "
@@ -11568,6 +12007,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     tr("request", n, 0);
                     if (use_mtp) mtp.set_prompt_len(n);
                     read_from = reread_to > 0 ? 0 : resume;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    // DFlash2 (this path does not record the followed sequence): the ring resets on every resume
+                    if (dflash.loaded()) dflash.on_resume(read_from, nullptr, 0);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     conversations.limit_reuse(read_from);
                 }   // ---- qwen4exp-p5 end
                 pp_total = n;
@@ -11611,6 +12054,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 ver.set_sampling(req_sp);
                 if (use_mtp) mtp.set_draft_sampling(req_sp);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.loaded()) dflash.set_sampling(req_sp.temperature, req_sp.seed, req_sp.greedy);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 {
                     static const bool aux_start = strata::aux_cpus::enabled();
                     const bool was_on = strata::aux_cpus::enabled();
@@ -11788,6 +12234,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 tr("window", pos, t);
                 rreq.tw0 = Clock::now();
                 if (use_mtp && mtp.prob() && from_sfx == 0 && t_mtp > 1) ver.set_spec_q(mtp.spec_q(), t_mtp - 1);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.prob() && from_sfx == 0 && t_mtp > 1) ver.set_spec_q(dflash.spec_q(), t_mtp - 1);
+                g_df2prof_kind = from_sfx != 0 ? 1 : 0;   // TALUS_Q4_DFLASH_PROF: the window's draft source
+                g_df2prof_tmtp = t_mtp;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 if (!ver.run(t, window, pos, win_pool_fn, win_pool_user, out_tokens, err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return -1;
@@ -11836,10 +12287,30 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             serve_ctx.draft_window = [&](int t, int accepted, int64_t pos, int need_draft, double req_spec_min_p,
                                          const int32_t* out_tokens, const int32_t* consumed, size_t n_consumed,
                                          int32_t* out_drafts, float* out_dprob) -> int {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                bool drafted = true;
+                if (use_dflash) {
+                    if (need_draft != 0) {
+                        drafted = dflash.inject_and_draft(accepted + 1, pos, out_tokens[(size_t) accepted], ver.stream(),
+                                                          out_drafts, out_dprob, err);
+                        if (drafted && out_dprob != nullptr && o.spec_min_p <= 0.0) {
+                            for (int di = 0; di < dflash.max_drafts(); ++di) out_dprob[di] = 1.0f;
+                        }
+                    } else {
+                        drafted = dflash.inject_verify(accepted + 1, pos, ver.stream(), err);
+                    }
+                } else {
+                    if (use_mtp && rreq.hist_n > 0 && mtp.coupled() && need_draft != 0)
+                        mtp.set_draft_history(consumed, (int64_t) n_consumed, out_tokens[(size_t) accepted]);
+                    drafted = !use_mtp || need_draft == 0 ||
+                              mtp.draft(t, out_tokens, pos, accepted, out_drafts, err, out_dprob, (float) req_spec_min_p);
+                }
+#else
                 if (use_mtp && rreq.hist_n > 0 && mtp.coupled() && need_draft != 0)
                     mtp.set_draft_history(consumed, (int64_t) n_consumed, out_tokens[(size_t) accepted]);
                 const bool drafted = !use_mtp || need_draft == 0 ||
                                      mtp.draft(t, out_tokens, pos, accepted, out_drafts, err, out_dprob, (float) req_spec_min_p);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -11847,6 +12318,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     rreq.dt_commit += msd(rreq.tw1, rreq.tw2);
                     rreq.dt_draft += msd(rreq.tw2, tw3);
                     rreq.dec_T += t;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    // TALUS_Q4_DFLASH_PROF=1 (diagnostic, opt-in): one line per decode window - its size T, the rows the
+                    // neural drafter filled (t_mtp), whether it was a suffix-lookup window, the accepted drafts, and the
+                    // verify / commit / inject / draft ms. Acceptance by draft position follows from (T, accepted).
+                    static const bool df2prof = [] { const char* e = std::getenv("TALUS_Q4_DFLASH_PROF"); return e && e[0] == '1'; }();
+                    if (df2prof) {
+                        static double last_inj = 0.0, last_dr = 0.0;
+                        const double inj = dflash.ms_inject - last_inj, dr = dflash.ms_draft - last_dr;
+                        last_inj = dflash.ms_inject;
+                        last_dr = dflash.ms_draft;
+                        std::fprintf(stderr, "talus df2prof: pos %lld T %d tmtp %d sfx %d acc %d verify %.3f commit %.3f inject %.3f draft %.3f host %.3f\n",
+                                     (long long) pos, t, g_df2prof_tmtp, g_df2prof_kind, accepted, msd(rreq.tw0, rreq.tw1),
+                                     msd(rreq.tw1, rreq.tw2), inj, dr, msd(rreq.tw2, tw3));
+                    }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 }
                 pcie_auto_step(rreq.req_pcie_frac);
                 if (rreq.adapt_thr.joinable()) {
@@ -12226,7 +12712,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 out->session_save_reclaim = o.session_save_reclaim ? 1 : 0;
                 out->trace = trace ? 1 : 0;
                 out->max_context = o.max_context;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                out->use_mtp = (use_mtp || use_dflash) ? 1 : 0;
+#else
                 out->use_mtp = use_mtp ? 1 : 0;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 return 0;
             };
             serve_ctx.p5_register = [&](const tk_qwen4exp_p5_hooks_t* hooks) -> int {
@@ -12260,7 +12750,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 return kvg_trim(cells, hold) ? 1 : 0;
             };
             serve_ctx.p5_session_zero = [&]() {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                q4_kv_zero_pre(ss);
                 strata::core::session_zero(ss, g, nullptr, main_cs);
+                q4_kv_zero_post(ss);
+#else
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 cudaStreamSynchronize(main_stream);
             };
             serve_ctx.p5_mtp_kv_restore = [&](int64_t resume) {
@@ -12423,7 +12919,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 rreq.dec_T += t;
                 pcie_auto_step(rreq.req_pcie_frac);
             };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            serve_ctx.p4 = use_dflash ? nullptr : &p4h;
+#else
             serve_ctx.p4 = &p4h;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             // ---- qwen4exp-p4 end
             return g_qwen4exp_rust_driver->run_serve_loop(g_qwen4exp_rust_driver->user_data, &serve_ctx);
         }
@@ -12642,7 +13142,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         std::vector<strata::core::SessionKvSource> sources;
                         // the live running state comes off the device in one synchronous copy
                         blocking("capture", sl.state_bytes == UINT64_MAX ? 0 : sl.state_bytes);
-                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, mtp.kv_state(),
+                        if (!strata::core::conversation_snapshot_sources(meta, sources, view, ss, g, Q4_SESSION_DRAFT,
                                                                          err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -12688,7 +13188,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                             return false;
                         };
                         if (!strata::core::conversation_session_read_limits(
-                                limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                                limits, ss, g, Q4_SESSION_DRAFT, (uint64_t) o.max_context,
                                 (uint64_t) std::max(o.prompt_cache, 1), err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -12705,7 +13205,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const double read_ms = ms();
                     // the whole image against this engine, still without any device write
                     blocking("validate", bytes);
-                    if (!strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err)) {
+                    if (!strata::core::conversation_snapshot_validate(image, ss, g, Q4_SESSION_DRAFT, err)) {
                         refuse(err);
                         continue;
                     }
@@ -12718,7 +13218,7 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
                     blocking("transfer", bytes);
-                    if (strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(), err) !=
+                    if (strata::core::conversation_snapshot_restore(image, ss, g, Q4_SESSION_DRAFT, err) !=
                         strata::core::ConversationRestore::restored) {
                         // validated above: a failure here is a transfer failure, after device writes began - never
                         // decode from a partial state; the server starts the engine again
@@ -12745,6 +13245,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus serve: session restored %zu tokens, %zu checkpoints, %zu bytes from %s "
                                  "in %.1f ms (read+check %.1f ms)\n", live.size(), checks.size(), bytes, path.c_str(),
                                  ms(), read_ms);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (dflash.loaded()) dflash.forget();   // a disk session: the drafter's ring never followed it
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     std::printf("RESTORED %zu %zu %.1f\n", live.size(), bytes, ms());
                 }
                 std::fflush(stdout);
@@ -12807,6 +13310,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     else if (key == "ignore_eos") req_ignore_eos = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "cache") req_cache = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (key == "pin") req_pin = strata::program::qwen4_snap_cut(req_pin);   // q4-prefill A': on the cut grid
+#endif
                     else if (key == "temperature") req_temperature = fv;
                     else if (key == "top_p") req_top_p = fv;
                     else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -12876,8 +13382,18 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            q4_kv_request(n, max_new, o.max_context);   // q4-prefill HWM zero
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            // Qwen4 images  ): the pixel form, GENI ... img_keys=.. img_px=.. @px <ids> + a raw RGB frame.  The
+            // Rust stdin reader took the frame with the line; the driver's geni_pixels encodes it and returns the rows in host
+            // memory, laid out as an SVE1 file's records, so the block below (positions, rows, keys) runs as for a file.
+            const bool geni_px = geni && emb_path == "@px";
+            double geni_px_ms = -1.0;   // >= 0: the encode time of this request's pictures, printed as VMS
+#endif
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -12894,8 +13410,38 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    std::FILE* f = nullptr;
+                    if (geni_px) {
+                        const float* px_rows = nullptr;
+                        const int64_t* px_grids = nullptr;
+                        size_t px_n = 0;
+                        double px_ms = 0.0;
+                        char px_err[256] = {};
+                        if (g_qwen4exp_rust_driver == nullptr || g_qwen4exp_rust_driver->geni_pixels == nullptr) {
+                            ve = "this engine has no image encoder";
+                        } else if (g_qwen4exp_rust_driver->geni_pixels(g_qwen4exp_rust_driver->user_data, req_img_keys.data(),
+                                                                       req_img_keys.size(), (int64_t) g.n_embd, &px_rows, &px_grids,
+                                                                       &px_n, &px_ms, px_err, sizeof px_err) != 1 ||
+                                   px_rows == nullptr || px_grids == nullptr || px_n == 0) {
+                            ve = px_err[0] != '\0' ? std::string(px_err) : std::string("the image encoder failed");
+                        } else {
+                            size_t off = 0;
+                            for (size_t k = 0; k < px_n; ++k) {
+                                imgs.push_back({px_grids[k * 3], px_grids[k * 3 + 1], px_grids[k * 3 + 2], off});
+                                off += (size_t) px_grids[k * 3] * (size_t) g.n_embd;
+                            }
+                            img_rows.assign(px_rows, px_rows + off);
+                            geni_px_ms = px_ms;
+                        }
+                    } else {
+                        f = std::fopen(emb_path.c_str(), "rb");
+                        if (!f) ve = "cannot open " + emb_path;
+                    }
+#else
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
+#endif
                     while (f && ve.empty()) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
@@ -12916,7 +13462,15 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     size_t k = 0;
                     while (ve.empty() && i < n) {
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                        if (k >= imgs.size()) {
+                            ve = geni_px ? "the prompt has more images than the image encoder"
+                                         : "the prompt has more images than the embeddings file";
+                            break;
+                        }
+#else
                         if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
+#endif
                         const Img& im = imgs[k++];
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
@@ -12939,7 +13493,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         i += im.n;
                         p += std::max(im.nx, im.ny);
                     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (ve.empty() && k != imgs.size())
+                        ve = geni_px ? "the image encoder has more images than the prompt"
+                                     : "the embeddings file has more images than the prompt";
+#else
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+#endif
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
@@ -12970,6 +13530,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 mrope_identity = !geni;
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (geni_px_ms >= 0.0) {   // the server reports it as vision_ms (the Rust serve loop's line)
+                std::printf("VMS %.1f\n", geni_px_ms);
+                std::fflush(stdout);
+            }
+#endif
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             if (n + max_new + 8 > o.max_context) {
                 std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
@@ -13296,9 +13862,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            // q4-prefill L1b: (d) the request's host timing marks start here; (b) a new sequence's first prompt chunk has
+            // its PLE rows read from the SSD while the session is reset (ple_prev -1 -1, as session_zero sets it), not
+            // after it: the prompt path adopts the gather when its first chunk is these tokens (same rows, same bytes)
+            strata::prefill::q4_host_t0();
+            strata::prefill::q4_host_mark("request setup", (long long) n, (long long) resume);
+            if (resume == 0 && stages.empty() && n > 1) sp.ple_prefetch_first(ids.data(), n - 1, 0, -1, -1);
+#endif
             if (resume == 0) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                q4_kv_zero_pre(ss);
                 strata::core::session_zero(ss, g, nullptr, main_cs);
+                q4_kv_zero_post(ss);
+#else
+                strata::core::session_zero(ss, g, nullptr, main_cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 cudaStreamSynchronize(main_stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                strata::prefill::q4_host_mark("session_zero synced", -1, -1);
+#endif
                 for (auto& st : stages) {
                     const strata::core::OnDevice on(st->dev);
                     strata::core::session_zero(st->ss, g, nullptr, (void*) st->stream);
@@ -13316,7 +13899,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     // that saved it read them in, when that request started at 0.  With the VRAM expert set fixed
                     // (--adapt-swaps 0) the answer must match the restored one token for token; anything the
                     // checkpoint missed shows up as a difference.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    q4_kv_zero_pre(ss);
                     strata::core::session_zero(ss, g, nullptr, main_cs);
+                    q4_kv_zero_post(ss);
+#else
+                    strata::core::session_zero(ss, g, nullptr, main_cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     cudaStreamSynchronize(main_stream);
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
@@ -13344,6 +13933,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            // DFlash2: the ring keeps its rows only when this prompt's prefix is proven to be what it followed
+            if (dflash.loaded()) dflash.on_resume(read_from, cur.data(), (int64_t) cur.size());
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             conversations.limit_reuse(read_from);
             pp_total = n;
             pp_from = read_from;
@@ -13539,6 +14132,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (logpos != nullptr && !ver.window_logprobs(nxt.data(), T, q, logpos_extra, logpos, e))
                         return false;
                     if (!ver.commit(T, e) || (use_mtp && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    if (use_dflash && !dflash.inject_verify(T, q, ver.stream(), e)) return false;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     q += T;
                     pp_reached = q;   // #471
                     pp_exact = true;
@@ -13722,8 +14318,29 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_BATCH_YIELD_CHUNKS");
                     return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 8;
                 }();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                // T21-U50: decouple batch prefill interleave slice from Qwen4's large o.prefill_chunk (16384),
+                // snapped to Q4_CUT_GRAIN=4 and >= Q4_MIN_PART=128 so active decode slots never stall >~400ms.
+                static const int64_t prefill_slice = [] {
+                    const char* v = std::getenv("STRATA_BATCH_PREFILL_SLICE");
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    int64_t s = v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 1024;
+                    if (s > 0) {
+                        s = std::max<int64_t>(128, (s / 4) * 4);
+                    }
+                    return s;
+#else
+                    return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+#endif
+                }();
+#endif  // T21-U50
                 const int64_t C = std::max<int64_t>(sp.chunk(), 1);
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 const int64_t piece = strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C, yield_chunks);
+#else   // T21-U50
+                const int64_t eff_C = prefill_slice > 0 ? std::min(C, prefill_slice) : C;
+                const int64_t piece = strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C, yield_chunks, prefill_slice);
+#endif  // T21-U50
                 if (piece <= 0) return sp.run(ids.data() + a0, b0 - a0, a0, e);
                 for (int64_t q = a0; q < b0;) {
                     const int64_t r = std::min(b0, q + piece);
@@ -13752,7 +14369,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         // read left), text only, and into a slot that is not decoding
                         const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                          (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                                          b0 - q > std::max<int64_t>(C, o.short_read);
+#else   // T21-U50
+                                         b0 - q > std::max<int64_t>(eff_C, o.short_read);
+#endif  // T21-U50
                         std::string ye;
                         const auto ty = Clock::now();
                         std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -13824,6 +14445,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (dflash.loaded()) dflash.set_sampling(req_sp.temperature, req_sp.seed, req_sp.greedy);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
                 static const bool aux_start = strata::aux_cpus::enabled();
@@ -13881,7 +14505,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::vector<int64_t> cuts;
             int64_t rust_cuts[6] = {};
             size_t rust_n_cuts = 0;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            // q4-prefill: this loop reads with o.prefill_chunk, so it plans with it (qwen4_finalize_cuts below); the Rust
+            // serve loop plans with the same rule and the chunk its serve info carries (state.rs q4_finalize_cuts)
+            if (false && g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->plan_prompt_cuts != nullptr &&
+#else
             if (g_qwen4exp_rust_driver != nullptr && g_qwen4exp_rust_driver->plan_prompt_cuts != nullptr &&
+#endif
                 g_qwen4exp_rust_driver->plan_prompt_cuts(
                     g_qwen4exp_rust_driver->user_data,
                     ids.data(),
@@ -13933,11 +14563,21 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 // Only add a snapshot; the existing token and image checks still decide reuse.
                 message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
                     ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token) : -1;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                // q4-prefill (message_boundary.hpp): every served chunk one of the cold read's, or a 128+ piece of one on the grid
+                const auto q4 = strata::program::qwen4_finalize_cuts(root_at, turn_at, message_at, pin_at, reread_to, read_from, n,
+                                                                     o.prefill_chunk, strata::program::qwen4_reference_path());
+                cuts = q4.cuts;
+                root_at = q4.root_at;
+                turn_at = q4.turn_at;
+                message_at = q4.message_at;
+#else
                 cuts = {reread_to, root_at, message_at, turn_at, n - 1};
                 if (pin_at >= 0) {
                     cuts.push_back(pin_at);
                     std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
                 }
+#endif
             }
             int64_t at = read_from;
             for (const int64_t to : cuts) {
@@ -13954,7 +14594,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
                 const auto tsp = Clock::now();
                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (win) sp.ple_prefetch_cancel();   // q4-prefill L1b: the windows read the PLE table themselves
+                strata::prefill::q4_host_mark(win ? "part read start (windows)" : "part read start", (long long) at, (long long) to);
                 const bool sp_ok = win ? read_windows(at, to, err) : read_part(at, to, err);
+                strata::prefill::q4_host_mark("part read end", (long long) at, (long long) to);
+#else
+                const bool sp_ok = win ? read_windows(at, to, err) : read_part(at, to, err);
+#endif
                 if (sp_ok) pp_exact = true;
                 if (trace) {
                     std::fprintf(stderr, "talus trace: read %lld tokens (%s) in %.1f ms\n", (long long) (to - at),
@@ -13983,11 +14630,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     break;
                 }
                 at = to;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                strata::prefill::q4_host_mark("checkpoint start", (long long) to, -1);
+#endif
                 if ((to == turn_at || to == root_at || to == message_at || to == pin_at) &&
                     !checkpoint_at(to, nullptr, to == message_at && to != turn_at && to != root_at && to != pin_at)) {   // the tail kind leaves first
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                strata::prefill::q4_host_mark("checkpoint end", (long long) to, -1);
+#endif
                 if (to == pin_at && !pin_checkpoint(pin_at))
                     std::fprintf(stderr, "talus serve: pin=%lld: its checkpoint was not kept\n", (long long) pin_at);
                 tr("part done", (long long) to, win ? 1 : 0);
@@ -13995,15 +14648,41 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            sp.ple_prefetch_cancel();   // q4-prefill L1b: an early gather no part adopted ends before decode reads the table
+#endif
             // talus#60: the prompt end, when no checkpoint of this request is near it (a raw prompt)
             if (!cancelled) {
                 const int64_t end_at = strata::program::prompt_end_checkpoint(
                     n, turn_at, root_at, message_at, pin_at, o.prompt_cache, req_ckpt, req_short_read,
                     from_live ? 0 : resume);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                strata::prefill::q4_host_mark("end checkpoint start", (long long) end_at, -1);
+#endif
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                static const bool q4_async = [] { const char* v = std::getenv("STRATA_Q4_CKPT_ASYNC"); return v != nullptr && v[0] == '1'; }();
+                bool q4_have = false;
+                for (const ConvCheckpoint& k : checks) q4_have = q4_have || (int64_t) k.ids.size() == end_at;
+                if (q4_async && end_at > 0 && o.prompt_cache > 0 && stages.empty() && p5_hooks.checkpoint == nullptr && !q4_have) {
+                    std::string e;
+                    if (!q4_ckpt_finalize() || !gpu_sync_ok() || !strata::core::conversation_checkpoint_snapshot(q4_snap, ss, g, (size_t) end_at, main_cs, e)) {
+                        std::printf("ERR saving a conversation checkpoint failed%s%s\n", ckpt_why.c_str(), e.empty() ? "" : (": " + e).c_str());
+                        return 1;
+                    }
+                    q4_snap_L = end_at;
+                } else if (end_at > 0 && !checkpoint_at(end_at, nullptr, false)) {
+                    std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                    return 1;
+                }
+#else
                 if (end_at > 0 && !checkpoint_at(end_at, nullptr, false)) {
                     std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
                     return 1;
                 }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                strata::prefill::q4_host_mark("end checkpoint end", (long long) end_at, -1);
+#endif
             }
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
@@ -14046,6 +14725,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             const bool rust_spec = g_qwen4exp_rust_driver != nullptr &&
                                    g_qwen4exp_rust_driver->plan_decode_window != nullptr;
             if (sfx_on && rust_spec && g_qwen4exp_rust_driver->reset_request_spec != nullptr) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                // STRATA_SPEC_SEED_ISOLATE (drafter track): any request with an explicit seed counts, greedy ones too
+                // (intended: greedy text never depends on the draft policy, only its speed does - measured that way in
+                // the isolation study; the CLI's --seed implies sampling, hence its `!o.greedy`)
+                if (g_qwen4exp_rust_driver->set_request_seeded != nullptr)
+                    g_qwen4exp_rust_driver->set_request_seeded(g_qwen4exp_rust_driver->user_data, req_seed > 0 ? 1 : 0);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 g_qwen4exp_rust_driver->reset_request_spec(
                     g_qwen4exp_rust_driver->user_data,
                     ids.data(),
@@ -14720,7 +15406,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 }
             }
             while (!pl_ran && !cancelled && produced_n < max_new) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                const bool use_neural = use_mtp || use_dflash;
+                int T = use_neural ? S_mtp : 1;   // no --mtp/--dflash: one token a round unless a lookup draft fires
+#else
                 int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 int T_mtp = T;
                 bool from_sfx = false;
                 int sfx_match = 0;
@@ -14730,8 +15421,13 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     g_qwen4exp_rust_driver->plan_decode_window(
                         g_qwen4exp_rust_driver->user_data,
                         first_window ? 1 : 0,
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                        use_neural ? 1 : 0,
+                        use_neural ? S_mtp : 1,
+#else
                         use_mtp ? 1 : 0,
                         use_mtp ? S_mtp : 1,
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                         S_mtp,
                         S,
                         S,
@@ -14758,6 +15454,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     if (first_window) T = 1;
                     T_mtp = T;
                 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                // A window may commit at most the tokens still to emit (max_tokens): a longer one committed accepted
+                // drafts the reply never contained, so the live state no longer matched the next turn's prompt and it fell
+                // back to a checkpoint (laptop check: 24/60 capped replies).
+                // MTP: the window holds the current token + T - 1 drafts and commits the current token + the accepted
+                // drafts (the bonus is not committed), so T = room + 1 commits only tokens the reply emits and leaves the
+                // capped position a draft row decided by rejection sampling as without the clamp. T = room (4e40d2eed)
+                // made the capped position the bonus row (sampled from the target directly): seeded replies changed their
+                // last token (laptop check: chat3s 16/18).
+                // DFlash2: windows are up to 8 rows and T = room, as measured on the DFlash2 branch (1a2c74db4).
+                {
+                    const int room = (int) std::max<int64_t>(1, max_new - produced_n);
+                    const int cap = use_dflash ? room : room + 1;
+                    if (T > cap) {
+                        T = cap;
+                        if (T_mtp > T) T_mtp = T;
+                        chain_n = T - T_mtp;
+                    }
+                }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
                 if (p + T > o.max_context) break;
@@ -14815,6 +15531,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.prob() && !from_sfx && T_mtp > 1) ver.set_spec_q(dflash.spec_q(), T_mtp - 1);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -14896,15 +15615,49 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                bool drafted = true;
+                if (use_dflash) {
+                    if (!eos && produced_n < max_new) {
+                        drafted = dflash.inject_and_draft(a + 1, p, outv[(size_t) a], ver.stream(),
+                                                          drafts.data(), dprob.data(), err);
+                        if (drafted && o.spec_min_p <= 0.0) {
+                            for (int di = 0; di < dflash.max_drafts(); ++di) dprob[(size_t) di] = 1.0f;
+                        }
+                    } else {
+                        drafted = dflash.inject_verify(a + 1, p, ver.stream(), err);
+                    }
+                } else {
+                    if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                        mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
+                    drafted = !use_mtp || eos || produced_n >= max_new ||
+                              mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                }
+#else
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
                 const bool drafted = !use_mtp || eos || produced_n >= max_new ||
                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += T;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    // TALUS_Q4_DFLASH_PROF=1: the same per-window line as the Rust-driver serve path (this loop serves
+                    // --cpp-engine requests)
+                    static const bool df2prof_c = [] { const char* e = std::getenv("TALUS_Q4_DFLASH_PROF"); return e && e[0] == '1'; }();
+                    if (df2prof_c) {
+                        static double last_inj_c = 0.0, last_dr_c = 0.0;
+                        const double inj = dflash.ms_inject - last_inj_c, dr = dflash.ms_draft - last_dr_c;
+                        last_inj_c = dflash.ms_inject;
+                        last_dr_c = dflash.ms_draft;
+                        std::fprintf(stderr, "talus df2prof: pos %lld T %d tmtp %d sfx %d acc %d verify %.3f commit %.3f inject %.3f draft %.3f host %.3f\n",
+                                     (long long) p, T, T_mtp, from_sfx ? 1 : 0, a, msd(tw0, tw1), msd(tw1, tw2), inj, dr,
+                                     msd(tw2, tw3));
+                    }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -14977,6 +15730,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.loaded()) dflash.note_followed(live.data(), (int64_t) live.size());   // the ring's sequence
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
                        pp_reached <= (int64_t) cur.size()) {
@@ -15115,6 +15871,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (!q4_ckpt_finalize()) {   // the prompt-end checkpoint joins the cache before DONE
+                std::printf("ERR saving a conversation checkpoint failed%s\n", ckpt_why.c_str());
+                return 1;
+            }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
             std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s\n",
                         (long long) produced_n,
@@ -15145,13 +15907,25 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                        int nd = 0;
+#endif  // T21-U50
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                                                                         sl.p - 1, sl.draft.data(), err)) {
+#else   // T21-U50
+                                                                        sl.p - 1, sl.draft.data(), err, nullptr, 0.0f, &nd)) {
+#endif  // T21-U50
                             std::fprintf(stderr, "talus batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
                         }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                         sl.draft_ready = true;
+#else   // T21-U50
+                        sl.draft_n = nd;
+                        sl.draft_ready = nd > 0;
+#endif  // T21-U50
                     }
                     sl.cvec = cvec_cached;
                     sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
@@ -15475,7 +16249,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             out->native_pack = native_pack ? 1 : 0;
             out->spec = o.spec;
             out->mtp_max_t = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            out->use_mtp = (!o.mtp.empty() || dflash.loaded()) ? 1 : 0;
+#else
             out->use_mtp = !o.mtp.empty() ? 1 : 0;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             out->suffix_draft = o.suffix_draft;
             out->lookup_chain = o.lookup_chain;
             out->lookup_chain_min = o.lookup_chain_min;
@@ -15590,6 +16368,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                     std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                     return -1;
                 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.loaded()) {
+                    prefill.set_dflash_taps(dflash.prefill_taps(), dflash.tap_layers(), dflash.prefill_tap_cap(),
+                        [&](int n_rows, int64_t p0, void* st, std::string& e) -> bool {
+                            return dflash.inject_prefill(n_rows, p0, (cudaStream_t) st, e);
+                        });
+                }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 if (!o.mtp.empty()) {
                     if (!mtp.bind(wt, &native_head, nullptr, err)) {
                         std::fprintf(stderr, "talus generate: %s\n", err.c_str());
@@ -15861,6 +16647,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             vh.blob = thits.blob;
             vh.slot_off = xcache.slot_offsets();
             vh.n_slots = xcache.slots();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (dflash.loaded()) gspec.ver.set_dflash_taps(dflash.verify_taps(), dflash.tap_layers());
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (!gspec.ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                 return -1;
@@ -15873,6 +16662,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             mem_mark("the verifier and the drafter's binding");
             gspec.ver.set_sampling(sp);
             if (gspec.use_mtp) mtp.set_draft_sampling(sp);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (dflash.loaded()) dflash.set_sampling(sp.temperature, sp.seed, sp.greedy);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             gspec.ver.set_split(o.spec_split);
             gspec.ver.set_pcie_mode(o.pcie_mode == "dma" ? 0 : o.pcie_mode == "direct" ? 1 : 2);
             drive.d.plan = gspec.ver.plan_sink();
@@ -15915,6 +16707,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             else if (gspec.pending.empty() || ++gspec.pending_age >= adapt_lag()) apply_pending_gen(true);
             if (gspec.use_mtp && mtp.prob() && from_sfx == 0 && t_mtp > 1 && o.spec_corrupt <= 0)
                 gspec.ver.set_spec_q(mtp.spec_q(), t_mtp - 1);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (dflash.prob() && from_sfx == 0 && t_mtp > 1 && o.spec_corrupt <= 0) gspec.ver.set_spec_q(dflash.spec_q(), t_mtp - 1);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (!gspec.ver.run(t, window, pos, &drive_pool_multi, &drive, out_tokens, err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                 return -1;
@@ -15966,8 +16761,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         };
         gen_ctx.spec_draft = [&](int t, int accepted, int64_t pos, int need_draft, const int32_t* out_tokens,
                                  int32_t* out_drafts, float* out_dprob) -> int {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            bool drafted = true;
+            if (dflash.loaded()) {
+                if (need_draft != 0) {
+                    drafted = dflash.inject_and_draft(accepted + 1, pos, out_tokens[(size_t) accepted],
+                                                      gspec.ver.stream(), out_drafts, out_dprob, err);
+                    if (drafted && out_dprob != nullptr && o.spec_min_p <= 0.0) {
+                        for (int di = 0; di < dflash.max_drafts(); ++di) out_dprob[di] = 1.0f;
+                    }
+                } else {
+                    drafted = dflash.inject_verify(accepted + 1, pos, gspec.ver.stream(), err);
+                }
+            } else {
+                drafted = !gspec.use_mtp || need_draft == 0 ||
+                          mtp.draft(t, out_tokens, pos, accepted, out_drafts, err, out_dprob, (float) o.spec_min_p);
+            }
+#else
             const bool drafted = !gspec.use_mtp || need_draft == 0 ||
                                  mtp.draft(t, out_tokens, pos, accepted, out_drafts, err, out_dprob, (float) o.spec_min_p);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (gspec.adapt_thr.joinable()) gspec.adapt_thr.join();
             if (!gspec.adapt_ok) return -1;
             if (!drafted) {
@@ -16063,6 +16876,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                             mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
                             (double) mtp.vram_bytes() / 1048576.0);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (dflash.loaded() && dflash.rounds > 0)
+                std::printf("%-24s %.3f ms/round inject, %.3f ms/round draft (%lld rounds)\n", "dflash2",
+                            dflash.ms_inject / (double) dflash.rounds, dflash.ms_draft / (double) dflash.rounds,
+                            (long long) dflash.rounds);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (gspec.adapt_ev) { cudaEventDestroy(gspec.adapt_ev); gspec.adapt_ev = nullptr; }
             if (gspec.adapt_stream) { cudaStreamDestroy(gspec.adapt_stream); gspec.adapt_stream = nullptr; }
             return 1;
@@ -16271,7 +17090,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (gspec.adapt_thr.joinable()) gspec.adapt_thr.join();
             return gspec.adapt_ok ? 1 : -1;
         };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        gen_ctx.p4 = dflash.loaded() ? nullptr : &p4g;
+#else
         gen_ctx.p4 = &p4g;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         // ---- qwen4exp-p4 end
         return g_qwen4exp_rust_driver->run_generate_loop(g_qwen4exp_rust_driver->user_data, &gen_ctx);
     }
@@ -16337,6 +17160,14 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (dflash.loaded()) {
+            prefill.set_dflash_taps(dflash.prefill_taps(), dflash.tap_layers(), dflash.prefill_tap_cap(),
+                [&](int n_rows, int64_t p0, void* st, std::string& e) -> bool {
+                    return dflash.inject_prefill(n_rows, p0, (cudaStream_t) st, e);
+                });
+        }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (!o.mtp.empty()) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
@@ -16687,11 +17518,17 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (dflash.loaded()) ver.set_dflash_taps(dflash.verify_taps(), dflash.tap_layers());
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;
         }
         const bool use_mtp = !o.mtp.empty();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const bool use_dflash = dflash.loaded();
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "talus generate: %s\n", err.c_str());
             return 1;
@@ -16699,6 +17536,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (dflash.loaded()) dflash.set_sampling(sp.temperature, sp.seed, sp.greedy);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
         // cudaMemcpyAsync + cudaLaunchHostFunc inside a verify window while the GPU spins on the flag they raise;
@@ -16892,6 +17732,10 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             );
         }
         if (sfx_on && rust_spec_cli && g_qwen4exp_rust_driver->reset_request_spec != nullptr) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (g_qwen4exp_rust_driver->set_request_seeded != nullptr)   // STRATA_SPEC_SEED_ISOLATE (drafter track)
+                g_qwen4exp_rust_driver->set_request_seeded(g_qwen4exp_rust_driver->user_data, o.seed > 0 && !o.greedy ? 1 : 0);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             g_qwen4exp_rust_driver->reset_request_spec(
                 g_qwen4exp_rust_driver->user_data,
                 o.tokens.data(),
@@ -16915,7 +17759,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 g_qwen4exp_rust_driver->plan_decode_window(
                     g_qwen4exp_rust_driver->user_data,
                     first_window ? 1 : 0,
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    (use_mtp || use_dflash) ? 1 : 0,
+#else
                     use_mtp ? 1 : 0,
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     S_mtp,
                     S_mtp,
                     o.spec,
@@ -16964,7 +17812,11 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_dflash) ? drafts[(size_t) i - 1]
+#else
                 int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
@@ -16979,6 +17831,9 @@ static int qwen4exp_engine_main(int argc, char** argv) {
             if (adapt_nowait()) apply_pending(false);
                 else if (pending.empty() || ++pending_age >= adapt_lag()) apply_pending(true);
             if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (dflash.prob() && !from_sfx && T_mtp > 1 && o.spec_corrupt <= 0) ver.set_spec_q(dflash.spec_q(), T_mtp - 1);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
                 std::fprintf(stderr, "talus generate: %s\n", err.c_str());
                 return 1;
@@ -17087,8 +17942,26 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            bool drafted = true;
+            if (use_dflash) {
+                if ((int64_t) produced.size() < max_new) {
+                    drafted = dflash.inject_and_draft(a + 1, p, outv[(size_t) a], ver.stream(),
+                                                      drafts.data(), dprob.data(), err);
+                    if (drafted && o.spec_min_p <= 0.0) {
+                        for (int di = 0; di < dflash.max_drafts(); ++di) dprob[(size_t) di] = 1.0f;
+                    }
+                } else {
+                    drafted = dflash.inject_verify(a + 1, p, ver.stream(), err);
+                }
+            } else {
+                drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            }
+#else
             const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
                                  mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -17202,6 +18075,12 @@ static int qwen4exp_engine_main(int argc, char** argv) {
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
         (void) pool_ms0;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (use_dflash && dflash.rounds > 0)
+            std::printf("%-24s %.3f ms/round inject, %.3f ms/round draft (%lld rounds)\n", "dflash2",
+                        dflash.ms_inject / (double) dflash.rounds, dflash.ms_draft / (double) dflash.rounds,
+                        (long long) dflash.rounds);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (use_mtp && rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,

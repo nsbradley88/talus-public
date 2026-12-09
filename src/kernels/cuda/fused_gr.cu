@@ -22,10 +22,10 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;    // n_embd: 2560 FN, 2048 Qwen4-35B
 constexpr int HC = 4;           // streams
 constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;     // hc_lr: 320 FN, 256 Qwen4-35B
 // the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, STRATA_GR_FAST): gfx906's, built for CUDA too
 #if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__)
 #define STRATA_GR_FAST_BUILD 1
@@ -175,6 +175,29 @@ struct GrMulti {
     float* xn;
     int T;
 };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse STRATA_HC_TOUCH: up to 4 16-byte loads a thread of a byte range, spread over the whole grid, issued early and
+// consumed late (gr_touch_sink: a data-dependent atomic no input can reach in practice, so the loads cannot be removed);
+// they only bring the range into the cache. A range longer than 4 x 16 B x the grid's threads is touched in part.
+__device__ unsigned g_gr_touch_sink;
+struct GrTouch { uint4 v[4]; };
+__device__ __forceinline__ void gr_touch_issue(GrTouch& tv, const void* p, int64_t bytes) {
+    const int64_t n16 = bytes / 16;
+    const int64_t nth = (int64_t) gridDim.x * gridDim.y * blockDim.x;
+    const int64_t id = ((int64_t) blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int64_t i = id + j * nth;
+        tv.v[j] = (p != nullptr && i < n16) ? reinterpret_cast<const uint4*>(p)[i] : make_uint4(0u, 0u, 0u, 0u);
+    }
+}
+__device__ __forceinline__ void gr_touch_sink(const GrTouch& tv) {
+    unsigned x = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) x ^= tv.v[j].x ^ tv.v[j].y ^ tv.v[j].z ^ tv.v[j].w;
+    if (x == 0x9e3779b9u) atomicOr(&g_gr_touch_sink, 1u);
+}
+#endif
 
 
 // S26 STRATA_QFUSE=1: the q8_1 image of `mixed`, written by the up kernels below. A q8_1 block is 32 columns and an
@@ -654,7 +677,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Before sm_80
 //    (and on HIP) the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = 1280;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = N / 2;                         // staged tile: half a stream (FN 1280 = 160 chunks of 8, 5 per lane)
 constexpr int HQ = H_TILE / 8 / 32;
 constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
@@ -910,7 +933,7 @@ int down_chunk(bool staged, int* tile_out) {
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
-        *tile_out = 2560;
+        *tile_out = N;
         return kFusedGrMaxT;
     }
     if (!attr[dev]) {
@@ -935,14 +958,14 @@ int down_chunk(bool staged, int* tile_out) {
         cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
         const bool small_tile = strata::cc_major_of(cc_maj) * 10 + strata::cc_minor_of(cc_min) == 75;
 #endif
-        const int tv = small_tile ? 1280 : 2560;
+        const int tv = small_tile ? N / 2 : N;
         tile[dev] = tv;
         int want = (int) (kFusedGrMaxT * tv * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         if (small_tile) {
-            cudaFuncSetAttribute(gr_down_multi_kernel<1280>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+            cudaFuncSetAttribute(gr_down_multi_kernel<N / 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         } else {
-            cudaFuncSetAttribute(gr_down_multi_kernel<2560>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+            cudaFuncSetAttribute(gr_down_multi_kernel<N>, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
         }
         auto set_staged_attr = [&](auto kernel, int max_t) {
             int ws = (int) (2 * max_t * H_TILE * sizeof(float));
@@ -979,7 +1002,7 @@ int down_chunk(bool staged, int* tile_out) {
         chunk_staged[dev] = capacity_staged < 1 ? 1 : (capacity_staged > kFusedGrMaxT ? kFusedGrMaxT : capacity_staged);
         attr[dev] = true;
     }
-    *tile_out = tile[dev] ? tile[dev] : 2560;
+    *tile_out = tile[dev] ? tile[dev] : N;
     return staged ? chunk_staged[dev] : chunk[dev];
 }
 
@@ -1048,7 +1071,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 #endif
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     const bool staged = variant >= kHcStaged;
-    int tv = 2560;
+    int tv = N;
     const int chunk_tok = down_chunk(staged, &tv);
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
     static const bool no_multi_gr = [] {
@@ -1082,12 +1105,12 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
             else if (exact_t && ct == 6) gr_down_staged_kernel<6, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
             else if (max4) gr_down_staged_kernel<4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
             else gr_down_staged_kernel<><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-        } else if (tv == 1280) {
-            if (max4) gr_down_multi_kernel<1280, 4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else gr_down_multi_kernel<1280><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+        } else if (tv == N / 2) {
+            if (max4) gr_down_multi_kernel<N / 2, 4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+            else gr_down_multi_kernel<N / 2><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
         } else {
-            if (max4) gr_down_multi_kernel<2560, 4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
-            else gr_down_multi_kernel<2560><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+            if (max4) gr_down_multi_kernel<N, 4><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+            else gr_down_multi_kernel<N><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
@@ -1359,7 +1382,7 @@ __global__ void gr_down_finish_kernel(GrMulti m) {
 constexpr int Q8B = 34;                             // Q8_0 block: fp16 d + 32 int8
 constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
-constexpr int Q8_KC = 640, Q8_NKC = D / Q8_KC;      // 16 chunks, 4 per stream
+constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;    // 16 chunks, 4 per stream (FN 640, Qwen4-35B 512)
 constexpr int Q8_CPS = N / Q8_KC;                   // chunks per stream
 constexpr int Q8_SPB = Q8_KC / 128;                 // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
@@ -1562,7 +1585,11 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 
 // STRATA_HC_Q8 on HIP gfx12: gr_up_q8_kernel with 32 columns / 512 threads a block, so a block owns a whole q8_1 group
 // (STRATA_QFUSE_HC: no counter, no fence; the same arithmetic per value as gr_up_q8_kernel)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+template <int T, bool TOUCH = false>
+#else
 template <int T>
+#endif
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[T][LR];
@@ -1570,6 +1597,10 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
     __shared__ float g[T][HC][Q32_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * Q32_COLS;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    GrTouch tv;   // STRATA_HC_TOUCH (C): the next weights (the router) into the cache while this kernel runs (TOUCH only)
+    if constexpr (TOUCH) gr_touch_issue(tv, m.a[0].touch_up, m.a[0].touch_up_bytes);
+#endif
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -1673,6 +1704,9 @@ __global__ void __launch_bounds__(Q32_THREADS) gr_up_q8_q32_kernel(GrMulti m, co
         y->qs[lane] = q;
         if (lane == 0) y->ds = q8_1_ds(d, sum);
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if constexpr (TOUCH) gr_touch_sink(tv);
+#endif
 }
 
 
@@ -1686,7 +1720,11 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+template <int T, int RPW = Q8_RPW, bool TOUCH = false>
+#else
 template <int T, int RPW = Q8_RPW>
+#endif
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
@@ -1715,6 +1753,10 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
             q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
         }
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    GrTouch tv;   // STRATA_HC_TOUCH (B): the up matrix into the cache while this kernel runs (TOUCH instances only)
+    if constexpr (TOUCH) gr_touch_issue(tv, m.a[0].touch_down, m.a[0].touch_down_bytes);
+#endif
     float ssp[P];
 #pragma unroll
     for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
@@ -1745,6 +1787,9 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         for (int w = 0; w < WARPS; ++w) s += red[w][t];
         ssg[t * Q8_NKC + kc] = s;
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if constexpr (TOUCH) gr_touch_sink(tv);
+#endif
     if (nrows == 0) return;
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
@@ -1906,11 +1951,20 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
                                   int stamp_i0) {
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (ts && m.a[0].touch_down != nullptr)   // STRATA_HC_TOUCH (B)
+        gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+    else
+#endif
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (m.a[0].touch_up != nullptr) gr_up_q8_q32_kernel<T, true><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);   // C
+        else
+#endif
         gr_up_q8_q32_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         return;
     }

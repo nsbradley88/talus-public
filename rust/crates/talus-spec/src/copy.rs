@@ -169,6 +169,18 @@ impl CopyProposer {
         &self.toks
     }
 
+    /// The decayed per-bucket copy acceptance counts (STRATA_SPEC_SEED_ISOLATE saves / restores them).
+    #[cfg(feature = "qwen4_35b")]
+    pub fn accept_stats(&self) -> ([f64; 4], [f64; 4]) {
+        (self.ok, self.bad)
+    }
+
+    #[cfg(feature = "qwen4_35b")]
+    pub fn set_accept_stats(&mut self, st: ([f64; 4], [f64; 4])) {
+        self.ok = st.0;
+        self.bad = st.1;
+    }
+
     /// A request starts now, with the tokens indexed so far as its context: nothing to resume, and matches may
     /// not reach back over this point (a shared chat header must not count as a long matching answer).
     pub fn begin_request(&mut self) {

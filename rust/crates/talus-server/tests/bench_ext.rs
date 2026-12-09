@@ -122,7 +122,9 @@ fn status_build_engine_energy() {
     // the weights (3 bytes = a "small" file) get hashed after the first status request
     let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     let mut got = None;
-    for _ in 0..200 {
+    // up to 30 s: the hashing thread shares the machine with every other test binary (4 s was not enough in a
+    // 14-core container running the whole workspace)
+    for _ in 0..1500 {
         let (_, st) = json(port, "GET", "/v1/talus/status?hash=weights", None);
         let w = st
             .get("build")

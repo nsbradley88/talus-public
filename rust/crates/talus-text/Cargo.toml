@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Qwen4-35B-A3B pre-tokenizer ("qwen4") and its ignore_merges rule; off in the default build
+qwen4_35b = []
+
 [dependencies]
 aho-corasick = "1"
 fancy-regex = "0.14"

@@ -8,24 +8,29 @@ serves each model through an OpenAI-compatible HTTP API.
 
 ## How fast is it?
 
-The current release is **v0.1.9**: two-box mode with the prompt cache gives the right replies again, `--chunk` above
-512 no longer faults at start-up, and Laguna-S-2.1 processes long prompts faster
-([release notes](https://github.com/nsbradley88/talus-public/releases)). Greedy output is unchanged on all five models.
+The current release is **2.0**: a sixth model, Qwen4-35B-A3B, with the DFlash2 drafter by default; images on
+Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B; DeepSeek V4.1 Flash as a Preview; and server fixes
+([release notes](https://github.com/nsbradley88/talus-public/releases)). Greedy text output of the five earlier models
+is unchanged.
 
-Tokens per second for Talus v0.1.9 (its release candidate 1) on a Ryzen AI Max+ 395 desktop (GMKtec
-EVO-X2, 128 GB, about 120 W sustained, all 16 CPU cores online), end to end through the HTTP server, each model in its shipped configuration.
+Tokens per second for Talus 2.0 on a Ryzen AI Max+ 395 desktop (Framework Desktop, 128 GB, about
+125 to 148 W sustained), end to end through the HTTP server, each model in its shipped configuration.
 `chat` is the sampled chat mix, `code` the coding-prompt mix, `edit` the code-editing mix, `pp2k` / `pp32k` prompt
-processing and `tg32k` generation at about 2K / 32K tokens of context. In brackets: the change from v0.1.8, measured
+processing and `tg32k` generation at about 2K / 32K tokens of context. In brackets: the change from v0.1.9, measured
 in the same session on the same desktop. Before each timed run, every weight file was read in
 full and checked against its pinned SHA-256.
 
 | Model | chat | code | edit | pp2k | pp32k | tg32k |
 |---|---|---|---|---|---|---|
-| Qwen3.8-27B | 51.2 (0.0 %) | 66.2 (0.0 %) | 133.2 (0.0 %) | 598 | 554 (+1.3 %) | 38.6 (0.0 %) |
-| Qwen3.8-Flash-Next | 62.4 (−1.0 %) | 73.6 (0.0 %) | 162.2 (−0.4 %) | 1,323 | 1,738 (+0.1 %) | 65.5 (0.0 %) |
-| GLM-5.3-Flash | 33.4 (+1.5 %) | 34.8 (−0.3 %) | 35.5 (−0.3 %) | 577 | 584 (+0.3 %) | 35.0 (0.0 %) |
-| MiMo-V2.6-Flash | 40.8 (+0.2 %) | 49.8 (0.0 %) | 65.1 (0.0 %) | 736 | 662 (0.0 %) | 42.8 (0.0 %) |
-| Laguna-S-2.1 | 43.6 (−0.9 %) | 54.6 (0.0 %) | 123.8 (−0.1 %) | 1,160 | 1,034 (+2.8 %) | 36.8 (−0.3 %) |
+| Qwen3.8-27B | 51.6 (−0.4 %) | 67.0 (0.0 %) | 135.4 (+0.2 %) | 594 | 551 (+0.2 %) | 38.8 (+0.3 %) |
+| Qwen3.8-Flash-Next | 64.0 (+0.2 %) | 74.0 (+0.1 %) | 165.8 (−0.2 %) | 1,336 | 1,768 (−0.1 %) | 65.9 (+0.2 %) |
+| GLM-5.3-Flash | 33.3 (−0.6 %) | 34.8 (−0.3 %) | 35.7 (0.0 %) | 570 | 577 (+0.5 %) | 35.1 (0.0 %) |
+| MiMo-V2.6-Flash | 41.0 (−1.0 %) | 50.3 (0.0 %) | 65.8 (−0.2 %) | 727 | 659 (+0.6 %) | 43.0 (+0.2 %) |
+| Laguna-S-2.1 | 44.0 (−0.7 %) | 55.1 (0.0 %) | 125.7 (0.0 %) | 1,160 | 1,041 (+0.4 %) | 37.2 (+0.3 %) |
+| Qwen4-35B-A3B (new) | 104.3 | 129.5 | 172.3 | | | |
+
+Qwen4-35B-A3B is new in 2.0, so it has no v0.1.9 figure; its row was measured on the 2.0 release tarball with the
+configuration `talus setup` writes ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
 
 The quality gates (long-context recall, an agentic smoke test on five coding tasks, logit rows against a frozen set,
 greedy output with drafts on and off, a 45-minute soak test) ran on both machines: the soaks on the desktop, the others
@@ -70,8 +75,8 @@ the same HTTP client and prompts; package power about 117-120 W for every engine
 
 Prompt processing is where Talus v0.1.3 trailed: gufo and tubo prefill the 27B's `UD-Q4_K_XL` file faster, and gufo
 prefilled Flash-Next 16 % faster at 32K (47 % at 2K). Those gaps are
-v0.1.3's: Talus's Flash-Next prompt processing was faster in each of v0.1.4 to v0.1.6, and in v0.1.7 to v0.1.9 its change is
-within noise (v0.1.9 against v0.1.8 is in the first table above), which narrows them. The other engines have not been re-measured, so this table still shows v0.1.3.
+v0.1.3's: Talus's Flash-Next prompt processing was faster in each of v0.1.4 to v0.1.6, and in v0.1.7 to 2.0 its change is
+within noise (2.0 against v0.1.9 is in the first table above), which narrows them. The other engines have not been re-measured, so this table still shows v0.1.3.
 
 Full tables (edit, 2K cells, time to first token, memory, the v0.1.2 figures from the same session, quality gates):
 [docs/RESULTS.md](docs/RESULTS.md). Every figure there names its machine and build. A model whose release run has not
@@ -95,8 +100,8 @@ In geology, talus is the slope of broken rock that collects at the foot of strat
 | OS | Linux with a ROCm SDK (see [Build](#build)) |
 
 We develop and measure on two machines with the same chip and 128 GB: an HP ZBook Ultra G1a laptop, whose firmware
-limits the APU to 70 W, and a GMKtec EVO-X2 desktop, which holds about 120 W. The speed figures come from the
-desktop and most quality gates from the laptop; every figure in [docs/RESULTS.md](docs/RESULTS.md) names its machine.
+limits the APU to 70 W, and a desktop: a Framework Desktop, which holds about 125 to 148 W, for 2.0 (a GMKtec EVO-X2,
+about 120 W, for earlier releases). The speed figures come from the desktop and most quality gates from the laptop; every figure in [docs/RESULTS.md](docs/RESULTS.md) names its machine.
 Other Strix Halo machines may allow other power limits; we have not measured them.
 
 The kernel library has per-architecture tables keyed by GPU target. Only gfx1151 is tuned. The code also knows
@@ -114,6 +119,13 @@ One model runs at a time; the machine serves nothing else.
 | GLM-5.3-Flash | MoE, MLA attention | our mixed 4-bit quant ("a4e3s") | built-in NextN MTP layer, 64K draft vocabulary |
 | MiMo-V2.6-Flash | MoE | 4-bit mixed quant ("MOPD-a4-x") | DFlash drafter (Q8_0), 64K draft vocabulary |
 | Laguna-S-2.1 | MoE, sliding-window attention | 4-bit quant ("Q4-lean") | DFlash drafter (Q8_0) + prompt lookup |
+| DeepSeek V4.1 Flash (**Preview**) | MoE (763B), streamed from disk | `UD-IQ1_M` (mixed low-bit quant) | prompt lookup, optional DSpark drafter |
+| Qwen4-35B-A3B | MoE | Unsloth UD-Q4_K_M | DFlash2 drafter (default) or the model's MTP head (selectable in `talus setup`), plus a suffix drafter |
+
+Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B also take images (from 2.0): `talus setup` installs each model's
+vision projector, and the server accepts pictures in Chat Completions, Messages and Responses requests.
+DeepSeek V4.1 Flash is a Preview: its output is exact (greedy output is the same with drafting on or off) and it passed
+its own quality gates, but its speed on one 128 GB machine is limited and we make no speed claims for it yet.
 
 Files, defaults, switches and memory per model: [docs/MODELS.md](docs/MODELS.md).
 
@@ -131,7 +143,8 @@ curl -fsSL https://raw.githubusercontent.com/nsbradley88/talus-public/main/insta
 It checks the machine, installs the ROCm SDK and the latest release's prebuilt programs (it checks their SHA-256 and needs no
 compiler, only git, curl and Python 3), and starts `talus setup`: pick models (Qwen3.8-27B is suggested for a first install), download them
 (resumable, checksum-verified), and, for GLM-5.3-Flash and MiMo-V2.6-Flash, set the kernel parameters they need
-(it shows the change and asks; it never reboots). Afterwards `talus doctor` checks and repairs the install,
+(it shows the change and asks; it never reboots). Afterwards `talus start`, `talus stop` and `talus status` control the
+server, `talus doctor` checks and repairs the install,
 `talus update` updates it, and `talus-tui` is the dashboard. Details: [docs/INSTALL-GUIDED.md](docs/INSTALL-GUIDED.md).
 
 Each [release](https://github.com/nsbradley88/talus-public/releases) has `talus-<tag>-linux-x86_64-gfx1151.tar.gz` with its
@@ -232,7 +245,8 @@ curl http://localhost:8000/v1/chat/completions \
 
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`), the
 Anthropic API (`/v1/messages`), and llama.cpp's `/tokenize`, `/detokenize` and `/completion`, so most coding agents
-and chat UIs connect to it directly.
+and chat UIs connect to it directly. With Qwen3.8-Flash-Next or Qwen3.8-27B, requests can carry images (see
+[docs/MODELS.md](docs/MODELS.md#images)).
 
 - **Streaming** with server-sent events.
 - **Tool calls** in the model's own format (Qwen XML, GLM `<arg_key>`/`<arg_value>`, JSON), returned as typed
@@ -291,6 +305,8 @@ that works best for it:
 - **Laguna-S-2.1:** a DFlash block-diffusion drafter (Q8_0) that proposes drafts from the model's hidden states, plus
   prompt lookup when the text repeats earlier text (code edits, quoting), with the draft length sized per step from
   the measured acceptance.
+- **Qwen4-35B-A3B:** DFlash2, a block drafter, by default; the model's own MTP head as a choice in `talus setup`; both
+  with a suffix drafter for repeated text.
 
 ## Documentation
 

@@ -29,7 +29,7 @@ use talus_model::qwen35::{
 };
 use talus_sched::{
     parse_ids_str, serve_stdio, write_done_line, write_pp_line, write_resume_line,
-    write_token_line, CancelToken, DoneStats, EngineProtocolBackend, GenCommand,
+    write_token_line, CancelToken, DoneStats, EngineProtocolBackend, GenCommand, GeniCommand,
     ScriptedProtocolBackend,
 };
 use talus_state::{Q36LayerStateView, Q36PromptCache};
@@ -203,6 +203,9 @@ pub struct CliConfig {
     /// the role, addresses (LAN ones from its hosts file) and split instead of the three flags above.
     pub cluster_file: Option<String>,
     pub cluster_node: Option<String>,
+    /// Talus 2.0 vision (Qwen3.8-27B): `--mmproj` / `--vision-max-tokens` / `--vision-max-rows` (talus-server's `vision`
+    /// block), split off argv before the parser; `None` = no images.
+    pub vision: Option<talus_model::qwen4exp::kld_flags::VisionCliOpts>,
 }
 
 impl Default for CliConfig {
@@ -290,6 +293,7 @@ impl Default for CliConfig {
             cluster_split: None,
             cluster_file: None,
             cluster_node: None,
+            vision: None,
         }
     }
 }
@@ -878,6 +882,10 @@ pub struct Q36StdioBackend {
     pub grammar: Option<grammar::GrammarCtx>,
     /// K31: whether the after-reply catch-up has been paying off (`TALUS_Q27_CATCHUP_SKIP`).
     catch_up_trigger: CatchUpTrigger,
+    /// Talus 2.0 vision: the native HIP encoder (`--mmproj`), and the event it records after a request's encode.
+    pub vision: Option<Box<dyn talus_model::qwen4exp::vision::ImageEncoder>>,
+    /// (a hipEvent_t, kept as an integer so the backend stays Send; 0 until the first picture)
+    vision_done: usize,
     /// K31: when the last reply's DONE went out (the log line with the client's gap).
     done_at: Option<Instant>,
 }
@@ -1033,6 +1041,8 @@ impl Q36StdioBackend {
             live: Vec::new(),
             live_pf: 0,
             catch_up_trigger: CatchUpTrigger::default(),
+            vision: None,
+            vision_done: 0,
             done_at: None,
             cache_live: cfg.cache_live != 0,
             ng: NgramMod::with_n(ng_n),
@@ -1079,6 +1089,35 @@ impl EngineProtocolBackend for Q36StdioBackend {
 
     fn supports_score(&self) -> bool {
         self.eng.cl.is_none()
+    }
+
+    // Talus 2.0 vision: GENI ... @px on one box with --mmproj
+    fn supports_vision(&self) -> bool {
+        self.vision.is_some() && self.eng.cl.is_none()
+    }
+
+    fn handle_geni(
+        &mut self,
+        cmd: &GeniCommand,
+        cancel: &CancelToken,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let key_ids = match self.geni_prepare(cmd, out) {
+            Ok(Some(k)) => k,
+            Ok(None) => {
+                self.geni_finish();
+                return Ok(());
+            }
+            Err(e) => {
+                self.geni_finish();
+                return Err(e);
+            }
+        };
+        let mut gen = cmd.gen.clone();
+        gen.prompt_ids = key_ids;
+        let res = self.handle_gen_core(&gen, Some(&cmd.gen.prompt_ids[..]), cancel, out);
+        self.geni_finish();
+        res
     }
 
     fn handle_score(
@@ -1135,6 +1174,119 @@ impl EngineProtocolBackend for Q36StdioBackend {
 }
 
 impl Q36StdioBackend {
+    /// Talus 2.0 vision: encode the request's pictures (prints `VMS <ms>`, which talus-server reports as vision_ms),
+    /// lay them out (`qwen4exp::vision_req::place`: the Flash-Next layout, `<|image_pad|>` = 248056 in this vocabulary),
+    /// hand the rows and the M-RoPE table to the engine, and return the cache-key ids: picture cells get ids above the
+    /// vocabulary derived from the picture's key and row, so the prompt cache never matches cells of another picture
+    /// and a resent picture matches its own. Ok(None) = an ERR line was written.
+    fn geni_prepare(
+        &mut self,
+        cmd: &GeniCommand,
+        out: &mut dyn Write,
+    ) -> io::Result<Option<Vec<i32>>> {
+        use talus_model::qwen4exp::vision::PixelImage;
+        use talus_model::qwen4exp::vision_req::{place, PicRec};
+        const IMAGE_PAD: i64 = 248056;
+        let fail = |out: &mut dyn Write, e: String| -> io::Result<Option<Vec<i32>>> {
+            writeln!(out, "ERR {e}")?;
+            out.flush()?;
+            Ok(None)
+        };
+        if self.vision.is_none() {
+            return fail(out, "this engine does not take images".into());
+        }
+        if self.vision_done == 0 {
+            let mut ev: hip_sys::hipEvent_t = std::ptr::null_mut();
+            if unsafe { hip_sys::hipEventCreate(&mut ev) } != hip_sys::hipSuccess {
+                return fail(out, "vision: cannot create an event".into());
+            }
+            self.vision_done = ev as usize;
+        }
+        let mut imgs = Vec::with_capacity(cmd.sizes.len());
+        let mut spans = Vec::with_capacity(cmd.sizes.len());
+        let mut at = 0usize;
+        for (i, &(w, h)) in cmd.sizes.iter().enumerate() {
+            let n = (w as usize) * (h as usize) * 3;
+            imgs.push(PixelImage {
+                w,
+                h,
+                rgb: &cmd.frame[at..at + n],
+                key: cmd.img_keys.get(i).copied().unwrap_or(0),
+            });
+            spans.push(at..at + n);
+            at += n;
+        }
+        let t0 = Instant::now();
+        let stream = self.eng.s_main.cast::<c_void>();
+        let done = self.vision_done as *mut c_void;
+        let encoded = match self.vision.as_mut().unwrap().encode(&imgs, stream, done) {
+            Ok(v) => v,
+            Err(e) => return fail(out, format!("vision encoder failed: {e}")),
+        };
+        unsafe {
+            let _ = hip_sys::hipEventSynchronize(done.cast());
+        }
+        writeln!(out, "VMS {:.1}", t0.elapsed().as_secs_f64() * 1e3)?;
+        let n_embd = self.eng.model().g.n_embd;
+        let ids: Vec<i64> = cmd.gen.prompt_ids.iter().map(|&t| t as i64).collect();
+        // the table covers every cell the request can write: prompt, generation and a verify window past it
+        let cells = ((ids.len() as i64) + cmd.gen.max_new + 512).min(self.eng.max_seq() as i64);
+        let mut recs = Vec::with_capacity(encoded.len());
+        let mut off = 0i64;
+        for (e, sp) in encoded.iter().zip(spans.iter()) {
+            recs.push(PicRec {
+                n: e.n,
+                nx: e.nx,
+                ny: e.ny,
+                off,
+                content: &cmd.frame[sp.clone()],
+            });
+            off += e.n * n_embd;
+        }
+        let (row_of, mrope, keys) = match place(
+            &recs,
+            &ids,
+            IMAGE_PAD,
+            n_embd,
+            cells,
+            &cmd.img_keys,
+            "image encoder",
+        ) {
+            Ok(x) => x,
+            Err(e) => return fail(out, e),
+        };
+        let parts: Vec<(*const f32, usize)> =
+            encoded.iter().map(|e| (e.rows, e.n as usize)).collect();
+        if let Err(e) = self.eng.set_image_rows(&parts, row_of) {
+            return fail(out, e);
+        }
+        if let Err(e) = self.eng.set_mrope_table(&mrope) {
+            return fail(out, e);
+        }
+        let n_vocab = self.eng.n_vocab() as i64;
+        let span = (i32::MAX as i64 - n_vocab) as u64;
+        let mut key_ids = cmd.gen.prompt_ids.clone();
+        for (k, e) in keys.iter().zip(encoded.iter()) {
+            for j in 0..e.n {
+                let h = k.hash
+                    ^ (j as u64)
+                        .wrapping_add(1)
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                key_ids[(k.start + j) as usize] = (n_vocab + ((h >> 1) % span) as i64) as i32;
+            }
+        }
+        Ok(Some(key_ids))
+    }
+
+    /// After a GENI request (also after an ERR): the engine back on the text path, the encoder's rows released.
+    fn geni_finish(&mut self) {
+        if let Some(v) = self.vision.as_mut() {
+            v.release();
+        }
+        self.eng.clear_image_rows();
+        self.eng.clear_mrope_table();
+    }
+
     /// After a lost link: reconnect (waiting up to `wait_s`), and drop the prompt-cache state (the worker's shard
     /// went with its session) and the live sequence.
     fn cluster_recover(&mut self, wait_s: u64) -> Result<(), String> {
@@ -1156,7 +1308,21 @@ impl Q36StdioBackend {
         cancel: &CancelToken,
         out: &mut dyn Write,
     ) -> io::Result<()> {
+        self.handle_gen_core(cmd, None, cancel, out)
+    }
+
+    /// `handle_gen_one` with a separate engine feed (Talus 2.0 vision: `cmd.prompt_ids` are the cache keys).
+    fn handle_gen_core(
+        &mut self,
+        cmd: &GenCommand,
+        feed: Option<&[i32]>,
+        cancel: &CancelToken,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
         let ids = &cmd.prompt_ids;
+        // Talus 2.0 vision: `feed` = the token ids the engine embeds; `ids` = the cache key (picture cells there carry
+        // ids derived from the picture, so no two pictures share cached cells). Text requests: the same slice.
+        let feed: &[i32] = feed.unwrap_or(&cmd.prompt_ids[..]);
         let cu_hit = self.catch_up_trigger.observe(ids);
         if let (Some(done_at), Some(arrived)) =
             (self.done_at.take(), talus_sched::last_line_arrival())
@@ -1352,7 +1518,7 @@ impl Q36StdioBackend {
                     continue;
                 }
                 let base = (at - reuse) as i64;
-                self.eng.process_with_callback(&ids[at..mk], true, |done| {
+                self.eng.process_with_callback(&feed[at..mk], true, |done| {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if let Err(e) =
                         write_pp_line(out, base + (done as i64), fresh as i64, elapsed_ms)
@@ -1373,7 +1539,7 @@ impl Q36StdioBackend {
             }
             if at < ids.len() {
                 let base = (at - reuse) as i64;
-                self.eng.process_with_callback(&ids[at..], true, |done| {
+                self.eng.process_with_callback(&feed[at..], true, |done| {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if let Err(e) =
                         write_pp_line(out, base + (done as i64), fresh as i64, elapsed_ms)
@@ -1388,7 +1554,7 @@ impl Q36StdioBackend {
             }
         } else if cut > 0 {
             self.eng
-                .process_with_callback(&ids[reuse..cut], true, |done| {
+                .process_with_callback(&feed[reuse..cut], true, |done| {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     if let Err(e) = write_pp_line(out, done as i64, fresh as i64, elapsed_ms) {
                         pp_err = Some(e);
@@ -1404,7 +1570,7 @@ impl Q36StdioBackend {
                 self.eng.cl_pc_save(&self.live, true);
             }
             let base = (cut - reuse) as i64;
-            self.eng.process_with_callback(&ids[cut..], true, |done| {
+            self.eng.process_with_callback(&feed[cut..], true, |done| {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if let Err(e) = write_pp_line(out, base + (done as i64), fresh as i64, elapsed_ms) {
                     pp_err = Some(e);
@@ -1415,12 +1581,13 @@ impl Q36StdioBackend {
             }
             self.live.extend_from_slice(&ids[cut..]);
         } else if fresh > 0 {
-            self.eng.process_with_callback(&ids[reuse..], true, |done| {
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                if let Err(e) = write_pp_line(out, done as i64, fresh as i64, elapsed_ms) {
-                    pp_err = Some(e);
-                }
-            });
+            self.eng
+                .process_with_callback(&feed[reuse..], true, |done| {
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if let Err(e) = write_pp_line(out, done as i64, fresh as i64, elapsed_ms) {
+                        pp_err = Some(e);
+                    }
+                });
             if let Some(e) = pp_err {
                 return Err(e);
             }
@@ -1447,7 +1614,7 @@ impl Q36StdioBackend {
             seed: cmd.seed,
         };
         let mut rng = SplitMix64::new(samp.seed);
-        let mut hist = ids.clone();
+        let mut hist = feed.to_vec();
         if self.ngram_k > 0 {
             self.ng.reset();
         }
@@ -2127,6 +2294,7 @@ impl talus_server::Engine for Q36HttpServerEngine {
             predicted_ms: ds.decode_ms,
             draft_n: (ds.offered > 0).then_some(ds.offered as usize),
             draft_accepted: (ds.offered > 0).then_some(ds.accepted.max(0) as usize),
+            vision_ms: None,
             finish_reason: ds.finish.to_string(),
         })
     }
@@ -3037,6 +3205,43 @@ pub fn run_cli(cfg: &CliConfig) -> i32 {
     } else {
         cfg
     };
+    // Talus 2.0 vision (Qwen3.8-27B): the encoder's weights and work buffer stay resident, so it is built before the
+    // context is sized (its memory counts like the weights do) and before the engine allocates.
+    let mut vision_enc: Option<Box<dyn talus_model::qwen4exp::vision::ImageEncoder>> = None;
+    if let Some(v) = cfg.vision.as_ref() {
+        use talus_model::qwen4exp::vision::ImageEncoder;
+        if !model.dense || cl_link.is_some() || !cfg.serve {
+            eprintln!("talus-cli: images: Qwen3.8-27B in serve mode on one box only");
+            return 2;
+        }
+        let mm = v.mmproj.clone().unwrap_or_default();
+        match talus_vision::HipVisionEncoder::new(
+            &mm,
+            v.max_tokens.unwrap_or(1024),
+            v.max_rows.unwrap_or(4096),
+        ) {
+            Ok(enc) => {
+                if enc.n_embd() != model.g.n_embd {
+                    eprintln!(
+                        "talus-cli: images: the projector's width {} is not the model's {}",
+                        enc.n_embd(),
+                        model.g.n_embd
+                    );
+                    return 2;
+                }
+                eprintln!(
+                    "talus-cli: vision encoder {} resident {} MiB",
+                    mm.display(),
+                    enc.total_bytes() >> 20
+                );
+                vision_enc = Some(Box::new(enc));
+            }
+            Err(e) => {
+                eprintln!("talus-cli: vision encoder: {e}");
+                return 1;
+            }
+        }
+    }
     // without --max-context the 27B takes the largest of 256K / 128K / 64K that fits in memory beside
     // the weights and the int8 prompt expansion. An explicit --max-context is always honoured.
     let mut auto_cfg;
@@ -3169,6 +3374,7 @@ pub fn run_cli(cfg: &CliConfig) -> i32 {
 
     if cfg.serve {
         let mut backend = Q36StdioBackend::new(eng, cfg);
+        backend.vision = vision_enc.take();
         if let Some(port) = cfg.serve_port {
             let max_ctx = backend.max_context().max(1) as usize;
             let tokenizer = talus_text::Tokenizer::from_gguf(Path::new(model_path)).ok();
@@ -3772,6 +3978,8 @@ where
                 "talus {} (based on strata 0.1.44.1)",
                 env!("CARGO_PKG_VERSION")
             );
+            #[cfg(feature = "qwen4_35b")]
+            println!("geometry qwen4_35b (Qwen4-35B-A3B build)");
             return 0;
         }
         if arg == "--families" {
@@ -3779,9 +3987,22 @@ where
             return 0;
         }
     }
+    // expert-store GPU self test (hidden)
+    if argv.get(1).map(String::as_str) == Some("xs-gpu-check") {
+        return talus_model::xsgpu::self_test(&argv[2..]);
+    }
+    if argv.get(1).map(String::as_str) == Some("xs-gpu-mem") {
+        return talus_model::xsgpu::mem_test(&argv[2..]);
+    }
     // Flash-Next (qwen4exp / --pack): dispatched to the Rust qwen4exp orchestrator before the Qwen35/Laguna/MiMo parser
     if talus_model::qwen4exp::is_qwen4exp_invocation(&argv) {
-        return talus_model::qwen4exp::run_qwen4exp_cli(&argv);
+        return talus_model::qwen4exp::run_qwen4exp_cli_with_vision(
+            &argv,
+            Some(|mmproj, max_tokens, max_rows| {
+                let enc = talus_vision::HipVisionEncoder::new(mmproj, max_tokens, max_rows)?;
+                Ok(Box::new(enc))
+            }),
+        );
     }
     // GLM-5.3-Flash : dispatched on the GGUF architecture before the Qwen/Laguna/MiMo parser
     if let Some(m) = argv
@@ -3792,9 +4013,26 @@ where
         if talus_model::glm::is_glm_gguf(std::path::Path::new(m)) {
             return glm_serve::run(&argv);
         }
+        if talus_model::ds41::is_ds41_gguf(std::path::Path::new(m)) {
+            return talus_model::ds41::cli::run(&argv);
+        }
     }
+    // Talus 2.0 vision (Qwen3.8-27B): the server's vision flags, split off before the parser (which does not know them)
+    let (argv, vis) = match talus_model::qwen4exp::kld_flags::split_vision_flags(&argv) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("talus-cli: {e}");
+            return 2;
+        }
+    };
+    let argv: Vec<String> = argv.into_iter().filter(|a| a != "--vision").collect();
     match parse_cli_args(argv) {
-        Ok(cfg) => run_cli(&cfg),
+        Ok(mut cfg) => {
+            if vis.mmproj.is_some() {
+                cfg.vision = Some(vis);
+            }
+            run_cli(&cfg)
+        }
         Err(e) => {
             eprintln!("{e}");
             2

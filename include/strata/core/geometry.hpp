@@ -71,7 +71,31 @@ struct CompiledGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// Qwen4-35B-A3B (qwen4exp, ): a build of its own (-DSTRATA_GEOMETRY=qwen4_35b); the FN build keeps the
+/// defaults above byte for byte.  Values from the GGUF (unsloth rev 85a51187): 40 trunk layers + 1 in-file MTP block.
+inline constexpr CompiledGeometry make_compiled_geometry() {
+    CompiledGeometry g{};
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.ssm_v_heads = 32;
+    g.ssm_value_dim = 4096;
+    g.ssm_conv_channels = 2 * 128 * 16 + 4096;   // 8192
+    g.n_head = 16;
+    g.hc_lr = 256;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    g.n_ff = 512;
+    g.n_ff_shexp = 512;
+    g.n_mtp_layers = 1;
+    return g;
+}
+inline constexpr CompiledGeometry kCompiledGeometry = make_compiled_geometry();
+#else
 /// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
 inline constexpr CompiledGeometry kCompiledGeometry{};
+#endif
+/// Query heads per KV head of the QSA attention kernels (FN 24 / 2 = 12; Qwen4-35B 16 / 2 = 8).
+inline constexpr int64_t kCompiledGqa = kCompiledGeometry.n_head / kCompiledGeometry.n_head_kv;
 
 }  // namespace strata::core

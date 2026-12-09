@@ -357,6 +357,49 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     }
 }
 
+/// Talus 2.0 vision (Qwen3.8-27B): k_attn_prep with interleaved M-RoPE (llama.cpp IMROPE, rope.dimension_sections
+/// 11/11/10/0, strata/kernels/mrope.hpp). The cell (*pos0 + t) still indexes the cache; the rotation of NEOX pair p
+/// (0..n_rot/2-1) uses position tab[cell * 3 + p % 3] (t, h, w) instead of the cell. A separate kernel so the text path
+/// (k_attn_prep) is untouched: the engine launches this one only while a request with pictures is active.
+__global__ void k_attn_prep_mrope(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
+                                  float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD, int n_rot,
+                                  const int32_t* pos0, int ctx, float base, float eps, __half* vt, int vt_ctx,
+                                  const int32_t* __restrict__ tab) {
+    __shared__ float sh[kThreads];
+    __shared__ float buf[256];
+    const int head = blockIdx.x, t = blockIdx.y;
+    const int pos = *pos0 + t;   // the cell
+    const bool isq = head < H;
+    const float* src = isq ? qg + ((size_t) t * H + head) * 2 * HD : kx + ((size_t) t * HKV + head - H) * HD;
+    const int i = threadIdx.x;
+    const float v0 = i < HD ? src[i] : 0.f;
+    const float s = block_sum(v0 * v0, sh);
+    const float r = rsqrtf(s / (float) HD + eps);
+    if (i < HD) buf[i] = v0 * r * (isq ? qw[i] : kw[i]);
+    __syncthreads();
+    if (i >= HD) return;
+    float v = buf[i];
+    const int half = n_rot / 2;
+    if (i < n_rot) {
+        const int p = i < half ? i : i - half;
+        const int rp = __ldg(tab + (size_t) pos * 3 + p % 3);   // t / h / w of this cell for pair p
+        const float theta = (float) rp * powf(base, -2.0f * (float) p / (float) n_rot);
+        float sn, cs;
+        sincosf(theta, &sn, &cs);
+        v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
+    }
+    if (isq) {
+        q[((size_t) t * H + head) * HD + i] = v;
+        gate[((size_t) t * H + head) * HD + i] = qg[((size_t) t * H + head) * 2 * HD + HD + i];
+    } else {
+        const int kh = head - H;
+        kc[((size_t) kh * ctx + pos) * HD + i] = __float2half(v);
+        const __half hv = __float2half(vx[((size_t) t * HKV + kh) * HD + i]);
+        if (vc) vc[((size_t) kh * ctx + pos) * HD + i] = hv;
+        if (vt) vt[vt_index(kh, pos, i, vt_ctx)] = hv;
+    }
+}
+
 /// Split-K attention, one block per (chunk of 256 cells, query row): query row qi = t * H + h (t from t0) sees the
 /// cells [0, *pos0 + t].  Writes the chunk's partial accumulator, max and sum; chunks past the query's cells write
 /// nothing (the merge stops before them).  grid (n_chunk, n_rows), block 256, HD == 256.
@@ -2086,6 +2129,14 @@ void launch_attn_prep(int T, cudaStream_t st, const float* qg, const float* kx, 
                                                        ctx, base, eps, vt, vt_ctx);
 }
 
+void launch_attn_prep_mrope(int T, cudaStream_t st, const float* qg, const float* kx, const float* vx, const float* qw,
+                            const float* kw, float* q, float* gate, __half* kc, __half* vc, int H, int HKV, int HD,
+                            int n_rot, const int32_t* pos0, int ctx, float base, float eps, __half* vt, int vt_ctx,
+                            const int32_t* tab) {
+    k_attn_prep_mrope<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, qw, kw, q, gate, kc, vc, H, HKV, HD, n_rot,
+                                                             pos0, ctx, base, eps, vt, vt_ctx, tab);
+}
+
 void launch_attn_part(dim3 grid, cudaStream_t st, const float* q, const __half* kc, const __half* vc,
                       const int32_t* pos0, int t0, int H, int HKV, int ctx, float scale, int n_chunk, float* pacc,
                       float* pm, float* pl) {
@@ -2447,6 +2498,23 @@ tk_status tk_q36_attn_prep(tk_ctx* ctx, int32_t n_tok, const float* qg, const fl
                                  static_cast<__half*>(vc), h, hkv, hd, n_rot, pos0, ctx_len, base, eps,
                                  static_cast<__half*>(vt), vt_ctx);
     return check_last_cuda_error(ctx, "tk_q36_attn_prep");
+    TK_TRY_END(ctx);
+}
+
+tk_status tk_q36_attn_prep_mrope(tk_ctx* ctx, int32_t n_tok, const float* qg, const float* kx, const float* vx,
+                                 const float* qw, const float* kw, float* q, float* gate, void* kc, void* vc, int32_t h,
+                                 int32_t hkv, int32_t hd, int32_t n_rot, const int32_t* pos0, int32_t ctx_len,
+                                 float base, float eps, void* vt, int32_t vt_ctx, const int32_t* mrope_tab,
+                                 tk_stream stream) TK_NOEXCEPT {
+    TK_TRY_BEGIN
+    if (mrope_tab == nullptr) {
+        tk_set_error(ctx, "tk_q36_attn_prep_mrope: null M-RoPE table");
+        return TK_ERR_NULL_PTR;
+    }
+    talus::q36::launch_attn_prep_mrope(n_tok, as_cuda_stream(stream), qg, kx, vx, qw, kw, q, gate,
+                                       static_cast<__half*>(kc), static_cast<__half*>(vc), h, hkv, hd, n_rot, pos0,
+                                       ctx_len, base, eps, static_cast<__half*>(vt), vt_ctx, mrope_tab);
+    return check_last_cuda_error(ctx, "tk_q36_attn_prep_mrope");
     TK_TRY_END(ctx);
 }
 

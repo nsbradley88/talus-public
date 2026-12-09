@@ -56,7 +56,7 @@ pub enum ShedClass {
     TransientArenas,
 }
 
-/// The fixed shedding order (operator, 2026-10-30): what costs least to rebuild and never changes outputs first
+/// The fixed shedding order: what costs least to rebuild and never changes outputs first
 /// (graphs, arenas), then the prompt cache's RAM tier, the prompt snapshots last.
 pub const SHED_ORDER: [ShedClass; 4] = [
     ShedClass::DecodeGraphs,
@@ -112,7 +112,7 @@ pub trait Shed {
 
     /// Whether dropping `class` can change a later request's output (a cache whose warm path is not bitwise the cold
     /// one, e.g. GLM's prompt snapshots: the request then completes as a cold run). Shed by default, last in the
-    /// order (operator option A, 2026-10-30); `TALUS_MEM_SHED_INEXACT=0` fails the request instead.
+    /// order; `TALUS_MEM_SHED_INEXACT=0` fails the request instead.
     fn inexact(&self, _class: ShedClass) -> bool {
         false
     }

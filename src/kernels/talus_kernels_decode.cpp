@@ -174,6 +174,7 @@ inline bool tk_is_supported_ids_qtype(tk_qtype qtype) noexcept {
         case TK_QTYPE_IQ3_S:
         case TK_QTYPE_IQ2_S:
         case TK_QTYPE_IQ1_M:
+        case TK_QTYPE_IQ1_S:   // ds-iq1s: mimo_mmvq_ids MimoSplit<19>
             return true;
         default:
             return false;

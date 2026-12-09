@@ -1584,7 +1584,7 @@ extern "C" tk_status tk_prefill_moe_mmq_l(
         const bool is_mmq_layout =
             (product->n_experts <= 1) || resolve_x_mmq(product->x_q8_1, x_layout, "tk_prefill_moe_mmq", ggml_t);
         const bool mimo_iq =
-            !is_mmq_layout && strata::kernels::mimo_is_iq_qtype(ggml_t) && ((product->w_cols % 256) == 0);
+            !is_mmq_layout && strata::kernels::mimo_has_grouped_mmq(ggml_t) && ((product->w_cols % 256) == 0);
         TALUS_VTRACE("tk_prefill_moe_mmq", "layout", ggml_t, is_mmq_layout ? 1 : 0, mimo_iq ? 1 : 0, product->n_experts > 1 ? 1 : 0);
         // IQ1_M has no MMQ path; with MMQ-layout activations (the IQ2_S / IQ2_XS D4 layout) and gfx11 it runs on
         // tp_moe (exact int8 representation of the IQ1_M weights, mode 1); otherwise unsupported as before
@@ -1626,6 +1626,11 @@ extern "C" tk_status tk_prefill_moe_mmq_l(
             mp.dst = product->dst;
             mp.ld_dst = product->ld_dst;
             if (talus::prefill::moe_gemm_iq1m_q8_1(mp, stream)) return TK_OK;
+        }
+        // ds-iq1s: IQ1_S has no plain-q8_1 grouped kernel (its prompt products are MMQ / tp_moe on MMQ-layout rows)
+        if (ggml_t == (int) TK_QTYPE_IQ1_S && !is_mmq_layout) {
+            record_error(ctx, "tk_prefill_moe_mmq: IQ1_S needs MMQ-layout activations (x_layout 1)");
+            return TK_ERR_UNSUPPORTED;
         }
         if (!mimo_iq && (!mmq::built() || !mmq::fits(ggml_t, product->w_rows))) {
             record_error(ctx, "tk_prefill_moe_mmq: quantization type or matrix shape unsupported by MMQ");
@@ -1950,6 +1955,54 @@ extern "C" tk_status tk_prefill_moe_mmq_gu(
     return tk_prefill_moe_mmq_gu_l(ctx, gate, w_up, swiglu_limit, -1, stream);
 }
 
+// ds41 M6 (talus#103, TALUS_DS_PF_GU): the fused gate/up + clamped SwiGLU on tp_moe for the ds41 prefill, without the
+// per-arch row rule (the caller opts in). gate->x_q8_1 in the MMQ layout (sorted rows). xq_out == nullptr: the SwiGLU
+// rows FP32 into gate->dst rows ids[r] (bitwise gate, up, talus_ds_swiglu_clamp); else the down projection's MMQ q8_1
+// rows (sorted order, xq_rows rows; bitwise + tk_q36_mmq_quantize(dst, ids, down_qtype)). 0 ok, 1 not covered (nothing
+// launched: run the separate path), -1 launch error.
+extern "C" int talus_ds_pf_moe_gu(const tk_moe_mmq_product* gate, const void* w_up, float swiglu_limit, int32_t down_qtype,
+                                  void* xq_out, int64_t xq_rows, tk_stream stream) TK_NOEXCEPT {
+    if (gate == nullptr || w_up == nullptr || gate->w == nullptr || gate->bounds_dev == nullptr || gate->x_q8_1 == nullptr)
+        return 1;
+    const int ggml_t = static_cast<int>(gate->qtype);
+    if (gate->n_experts <= 1 || gate->y_scale_dev != nullptr || !talus::prefill::tp_gfx11_wmma() ||
+        !talus::prefill::moe_gu_supported(ggml_t, (int) gate->w_rows, (int) gate->w_cols))
+        return 1;
+    if (xq_out != nullptr) {
+        if (xq_rows < gate->total_rows ||
+            !talus::prefill::moe_gu_q8_supported(ggml_t, (int) down_qtype, (int) gate->w_rows, (int) gate->w_cols))
+            return 1;
+    } else if (gate->dst == nullptr || gate->ld_dst < gate->w_rows) {
+        return 1;
+    }
+    if (gate->max_rows == 0 || gate->total_rows == 0) return 0;
+    try {
+        talus::prefill::MoeProduct mp;
+        mp.w = gate->w;
+        mp.type = ggml_t;
+        mp.expert_bytes = gate->expert_bytes;
+        mp.n = (int) gate->w_rows;
+        mp.k = (int) gate->w_cols;
+        mp.n_experts = gate->n_experts;
+        mp.xq = gate->x_q8_1;
+        mp.bounds = gate->bounds_dev;
+        // q8 form: the down projection's xq is in sorted (bounds) order, row r = hh row ids[r], so store at r
+        mp.ids = xq_out != nullptr ? nullptr : gate->ids_dev;
+        mp.total_rows = gate->total_rows;
+        mp.max_rows = gate->max_rows;
+        mp.dst = xq_out != nullptr ? nullptr : gate->dst;
+        mp.ld_dst = xq_out != nullptr ? 0 : gate->ld_dst;
+        mp.w_up = w_up;
+        mp.swiglu_limit = swiglu_limit;
+        mp.q8_out = xq_out;
+        mp.q8_rows = xq_rows;
+        if (talus::prefill::moe_gemm(mp, stream)) return 0;
+        return cudaGetLastError() == cudaSuccess ? 1 : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
 extern "C" tk_status tk_prefill_moe_mmq_iq(
     tk_ctx* ctx,
     tk_qtype gu_qtype,
@@ -2091,6 +2144,93 @@ extern "C" tk_status tk_attn_prefill_fa(
 namespace {
 std::mutex g_no_blas_mu;
 std::set<const tk_ctx*> g_no_blas_ctx;
+__global__ void tk_ds_f2h_rows(const float* __restrict__ x, int64_t ldx, __half* __restrict__ y, int64_t cols) {
+    const float2* xr = reinterpret_cast<const float2*>(x + blockIdx.y * ldx);
+    __half2* yr = reinterpret_cast<__half2*>(y + blockIdx.y * cols);
+    for (int64_t c = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; c < cols / 2; c += (int64_t) gridDim.x * blockDim.x)
+        yr[c] = __float22half2_rn(xr[c]);
+}
+}  // namespace
+
+// DS41 M6 TALUS_DS_PF_F16 (opt-in, not bitwise vs the int8 MMQ): one prompt dense product y[rows][ldy] = x . W^T with
+// FP16 operands and FP32 accumulation. x rows (stride ldx floats, n_in used) go to FP16 in `xh` (rows x n_in halves),
+// W (ggml blocks, n_out rows of n_in) is dequantized to FP16 in the prefill state's scratch (sliced by rows when it
+// does not fit), then mode 1 = hipBLASLt, mode 2 = strata_pf_gemm_f16_ld on a K+64-padded scratch (falls back to 1).
+// mode | 8: xh already holds these rows of x in FP16 (the previous call's input, same x / ldx / rows / n_in): skip the
+// conversion. mode | 16: xh already holds x in FP16 with x's layout (row stride ldx halves; TALUS_DS_PF_ROPE_H): no
+// conversion, the GEMM reads it in place; only the mode 2 GEMMs take it (else 1: the caller's MMQ reads x).
+// Idea credit: gufo feat/ds41 FP16-WMMA dense projections (THIRD_PARTY_NOTICES section 6); no code taken.
+extern "C" int talus_ds_pf_dense_f16(tk_ctx* ctx, int32_t qtype, const void* w, const float* x, int64_t ldx, float* y,
+                                     int64_t ldy, int64_t rows, int64_t n_out, int64_t n_in, void* xh, int32_t mode,
+                                     tk_stream stream) TK_NOEXCEPT {
+    if (ctx == nullptr || w == nullptr || x == nullptr || y == nullptr || xh == nullptr || ldx < n_in || ldy < n_out ||
+        n_in % 32 != 0 || !dequant_f16_supported(qtype))
+        return 1;
+    if (rows <= 0) return 0;
+    try {
+        tk_status st = TK_OK;
+        tk_prefill_state* state = ensure_state(ctx, &st);
+        if (state == nullptr || !state->has_gpu) return 2;
+        auto* xs = static_cast<uint16_t*>(xh);
+        if (rows > 65535 || (ldx & 1)) return 1;
+        const bool reuse = (mode & 8) != 0, strided = (mode & 16) != 0;
+        mode &= 7;
+        if (strided && (mode != 2 || ldx % 8 != 0)) return 1;
+        const int64_t ldh = strided ? ldx : n_in;
+        // the wide Q6_K dequant (bitwise the narrow one, faster here) unless STRATA_DEQUANT_WIDE says otherwise
+        static const bool wide_set = [] {
+            if (std::getenv("STRATA_DEQUANT_WIDE") == nullptr) strata::kernels::dequant_set_wide(1);
+            return true;
+        }();
+        (void) wide_set;
+        const dim3 grid((unsigned) std::min<int64_t>((n_in / 2 + 255) / 256, 64), (unsigned) rows);
+        if (!reuse && !strided)
+            tk_ds_f2h_rows<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, ldx, reinterpret_cast<__half*>(xs), n_in);
+#ifdef STRATA_USE_HIP
+        // TALUS_DS_PF_F16_Q6=1: Q6_K weights decoded in the GEMM's loader (no dequant pass, no scratch); bitwise mode 2
+        static const bool q6 = [] { const char* v = std::getenv("TALUS_DS_PF_F16_Q6"); return v != nullptr && v[0] == '1'; }();
+        if (q6 && mode == 2 && qtype == 14 &&
+            strata_pf_gemm_q6k_ld(xs, ldh, w, y, rows, n_out, n_in, ldy, 0.0f, stream))
+            return 0;
+#endif
+        const int64_t ldw = n_in + 64;
+        // 48M halves (96 MiB): the largest DS41 dense weight (q_b, 32768 x (1024 + 64)) in one piece
+        const int64_t want = std::min<int64_t>(n_out * ldw, 48ll << 20);
+        if (state->dequant_scratch_elems < want && ensure_dequant_scratch(*state, want, ctx) != TK_OK) return 3;
+#ifdef STRATA_USE_HIP
+        if (mode == 2) {
+            // row slices of the K+64-padded FP16 weight, balanced, a multiple of 256 rows (the GEMM's N tile)
+            const int64_t cap = state->dequant_scratch_elems / ldw;
+            const int64_t ns = (n_out + cap - 1) / cap;
+            const int64_t sl = std::min<int64_t>(cap, ((n_out + ns - 1) / ns + 255) / 256 * 256);
+            bool ok = sl > 0;
+            for (int64_t r0 = 0; ok && r0 < n_out; r0 += sl) {
+                const int64_t nr = std::min<int64_t>(sl, n_out - r0);
+                ok = strata::kernels::dequant_f16_ld(qtype, w, r0, nr, n_in, ldw, state->dequant_scratch, stream) &&
+                     strata_pf_gemm_f16_ld(xs, ldh, state->dequant_scratch, ldw, y + r0, rows, nr, n_in, ldy, 0.0f,
+                                           stream);
+                if (!ok && r0 > 0) return 7;   // a later slice declined after earlier ones ran: no silent mix
+            }
+            if (ok) return 0;
+        }
+#endif
+        if (strided) return 1;
+        const int64_t slice = state->dequant_scratch_elems / n_in;
+        if (slice <= 0) return 3;
+        for (int64_t r0 = 0; r0 < n_out; r0 += slice) {
+            const int64_t ns = std::min<int64_t>(slice, n_out - r0);
+            strata::kernels::dequant_f16(qtype, w, r0, ns, n_in, state->dequant_scratch, stream);
+            if (run_f16_gemm(*state, xs, state->dequant_scratch, y + r0, rows, ns, n_in, ldy, n_in, 0.0f, stream, ctx) !=
+                TK_OK)
+                return 4;
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : 5;
+    } catch (...) {
+        return 6;
+    }
+}
+
+namespace {
 bool ctx_skips_blas(const tk_ctx* ctx) noexcept {
     try {
         std::lock_guard<std::mutex> lock(g_no_blas_mu);

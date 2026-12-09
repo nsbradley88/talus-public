@@ -45,15 +45,25 @@ PleConsts ple_artifact_consts() {
     // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
     // them instead of surfacing it.  The parity test checks the two agree.
     PleConsts c{};
-    c.mult[0] = 23703573157769ull;
+    c.mult[0] = 23703573157769ull;   // Qwen4-35B-A3B carries the same three multipliers
     c.mult[1] = 20109073645365ull;
     c.mult[2] = 8052911324071ull;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // Qwen4-35B-A3B (unsloth rev 85a51187 qwen4exp.ple.head_vocab_sizes / head_offsets, verbatim)
+    const uint64_t vocab[PLE_N_HEADS] = {
+        10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+        10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+    const uint64_t offset[PLE_N_HEADS] = {
+        0,         10000019,  20000098,  30000201,  40000322,  50000461,  60000602,  70000771,
+        80000960,  90001183,  100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+#else
     const uint64_t vocab[PLE_N_HEADS] = {
         20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077,
         20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171};
     const uint64_t offset[PLE_N_HEADS] = {
         0,        20000003, 40000026, 60000059, 80000106, 100000165, 120000228, 140000297,
         160000374, 180000455, 200000548, 220000655, 240000802, 260000955, 280001114, 300001275};
+#endif
     for (int i = 0; i < PLE_N_HEADS; ++i) {
         c.vocab[i] = vocab[i];
         c.offset[i] = offset[i];
@@ -616,6 +626,54 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     return true;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+bool PleTable::gather_split(const uint32_t* rows, size_t n_tokens, float* out, PleTable* const* extra, size_t n_extra,
+                            std::string& err, uint64_t* hits, uint64_t* misses) {
+    if (r1_ != nullptr || impl_->mode != PleIo::Direct) return gather_batch(rows, n_tokens, out, err);
+    if (impl_->pending) { err = "PleTable::gather_split while a token is in flight"; return false; }
+    wait_prefetches();
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    const uint32_t rb = impl_->rb;
+    std::vector<uint8_t> raw(n * rb);
+    std::vector<uint32_t> miss;
+    miss.reserve(n);
+    const size_t h = impl_->reader.cache_lookup(rows, n, raw.data(), miss);
+    if (hits) *hits = h;
+    if (misses) *misses = miss.size();
+    // the misses in order over the readers (a few per reader are not worth a thread)
+    size_t nr = 1 + n_extra;
+    while (nr > 1 && miss.size() < 256 * nr) --nr;
+    std::vector<std::vector<uint32_t>> rk(nr);
+    std::vector<std::vector<uint8_t>> bk(nr);
+    std::vector<std::string> ek(nr);
+    std::vector<char> ok(nr, 1);
+    auto job = [&](size_t k) {
+        const size_t a = miss.size() * k / nr, b = miss.size() * (k + 1) / nr;
+        rk[k].resize(b - a);
+        for (size_t i = a; i < b; ++i) rk[k][i - a] = rows[miss[i]];
+        bk[k].resize((b - a) * rb);
+        if (b == a) return;
+        strata::ngram::PleReader& rd = k == 0 ? impl_->reader : extra[k - 1]->impl_->reader;
+        const auto t = rd.issue(rk[k].data(), b - a, bk[k].data());   // reader 0: its worker fills this table's cache
+        ok[k] = rd.collect(t, ek[k]);
+    };
+    std::vector<std::thread> th;
+    for (size_t k = 1; k < nr; ++k) th.emplace_back(job, k);
+    job(0);
+    for (auto& x : th) x.join();
+    for (size_t k = 0; k < nr; ++k)
+        if (!ok[k]) { err = ek[k]; return false; }
+    for (size_t k = 0; k < nr; ++k) {
+        const size_t a = miss.size() * k / nr;
+        if (k > 0) impl_->reader.cache_fill(rk[k].data(), bk[k].data(), rk[k].size());
+        for (size_t i = 0; i < rk[k].size(); ++i) std::memcpy(raw.data() + (size_t) miss[a + i] * rb, bk[k].data() + i * rb, rb);
+    }
+    for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * rb, out + i * PLE_HEAD_DIM);
+    impl_->bytes_read += (uint64_t) miss.size() * rb;
+    return true;
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 void PleTable::set_injected_delay_us(double us) {
     if (r1_ != nullptr) { r1_->set_injected_delay_us(r1h_, us); return; }   // qwen4exp-r1
     impl_->reader.set_injected_delay_us(us);

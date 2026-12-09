@@ -33,6 +33,10 @@
 #include "strata/prefill/moe_w16.hpp"
 #include "strata/prefill/tp_tune.hpp"
 #include "strata/prefill/tp_moe.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/core/geometry.hpp"   // q4-prefill L1a
+#include <atomic>
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 #include <algorithm>
 #include <type_traits>
@@ -47,6 +51,13 @@ constexpr int AB = 80;     // the native activation unit: 64 int8 codes, then {d
 constexpr int TR = 64;     // fused::group's tile rows (kTileRows)
 constexpr int WROWS = 256; // weight rows per work item
 constexpr int ASTR = 72;   // bf16 per staged activation row (64 + 8: 144-byte rows, conflict-free 16-lane reads)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-prefill L1a: the compiled geometry's expert shape (Qwen4-35B-A3B: gate/up K 2048 = n_embd, 512 features = n_ff;
+// down K 512, 2048 rows); the native layout's H units per row (n_ff / 64)
+constexpr int W16_N = (int) strata::core::kCompiledGeometry.n_embd, W16_FF = (int) strata::core::kCompiledGeometry.n_ff;
+constexpr int W16_HU = W16_FF / 64;
+constexpr int T_IQ4_XS = GGML_TYPE_IQ4_XS, T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q6_K = GGML_TYPE_Q6_K;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 constexpr int T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_NL = GGML_TYPE_IQ4_NL, T_IQ2_S = GGML_TYPE_IQ2_S, T_IQ2_XXS = GGML_TYPE_IQ2_XXS,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS;
 
@@ -230,6 +241,290 @@ template <> struct Fmt<T_IQ4_NL> {
     }
 };
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-prefill L1a: Qwen4-35B-A3B's expert formats (UD-Q4_K_M: gate/up IQ4_XS / Q4_K / Q5_K, down Q5_K; Q6_K down keeps the
+// int8 kernels for now). A group = one 256-value super-block = 4 stages of 64 values; a table per 32-value sub-block
+// (TK = 2: the sub-steps KK 0 and 2 start sub-blocks 2 ST and 2 ST + 1). Each table entry is ggml's dequantize_row_*
+// product, computed in fp32 and rounded once to the 16-bit operand (cvt16).
+// get_scale_min_k4: the 6-bit scale and minimum of sub-block J from the 12 scale bytes at byte 4 of a Q4_K / Q5_K block
+template <int J, int NW> __device__ __forceinline__ void q4k_scale_min(const uint32_t (&w)[NW], float& sc, float& mn) {
+    if constexpr (J < 4) {
+        sc = (float) (u8<4 + J>(w) & 63u);
+        mn = (float) (u8<8 + J>(w) & 63u);
+    } else {
+        sc = (float) ((u8<8 + J>(w) & 0xfu) | ((u8<J>(w) >> 6) << 4));
+        mn = (float) ((u8<8 + J>(w) >> 4) | ((u8<4 + J>(w) >> 6) << 4));
+    }
+}
+// 16 table entries e[q] = cvt16(a * q - b), q = 0..15 (+ q0), as byte planes
+template <bool H> __device__ __forceinline__ void kq_table16(float a, float b, float q0, uint32_t (&lo)[4], uint32_t (&hi)[4]) {
+    uint32_t e[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) e[i] = cvt16<H>(__fsub_rn(__fmul_rn(a, (float) i + q0), b));
+#pragma unroll
+    for (int k = 0; k < 4; ++k) planes4<H>(e[4 * k], e[4 * k + 1], e[4 * k + 2], e[4 * k + 3], lo[k], hi[k]);
+}
+// 4 nibble codes (bytes of n, 0..15) looked up in a 16-entry table: low and high byte planes of 4 values
+__device__ __forceinline__ void lut16(uint32_t n, const uint32_t (&tlo)[4], const uint32_t (&thi)[4], uint32_t& lo, uint32_t& hi) {
+    const uint32_t sel = n & 0x07070707u;
+    const uint32_t msk = perm(0u, 0u, ((n >> 3) & 0x01010101u) | 0x0c0c0c0cu);   // 0xff where code >= 8
+    lo = (msk & perm(tlo[3], tlo[2], sel)) | (~msk & perm(tlo[1], tlo[0], sel));
+    hi = (msk & perm(thi[3], thi[2], sel)) | (~msk & perm(thi[1], thi[0], sel));
+}
+// IQ4_XS (gate/up, k 2048): 136-byte super-blocks: d (0-1), scales_h (2-3), scales_l (4-7), codes 16 bytes per sub-block
+// at 8 (low nibbles = values 0..15, high = 16..31); dl = d (ls - 32), w = dl kvalue[code]
+template <> struct Fmt<T_IQ4_XS> {
+    static constexpr int GS = 4, GB = 136, TK = 2, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t h[3]; uint32_t q[9]; };   // the header, the stage's 32 code bytes (sub-blocks 2 ST, 2 ST + 1)
+    struct Tab { uint32_t lo[4], hi[4]; };
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<3>(r, go, x.h);
+        fetch<9>(r, go + 8 + 32 * ST, x.q);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<3>(x.h, go);
+        align<9>(x.q, go + 8 + 32 * ST);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        constexpr int IB = 2 * ST + KK / 2;
+        constexpr float kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        const float d = half_at<0>(x.h);
+        const uint32_t sh = dw<0>(x.h) >> 16;
+        const int ls = (int) (((u8<4 + IB / 2>(x.h) >> (4 * (IB % 2))) & 0xfu) | (((sh >> (2 * IB)) & 3u) << 4));
+        const float dl = __fmul_rn(d, (float) (ls - 32));
+        uint32_t e[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) e[i] = cvt16<H>(__fmul_rn(dl, kv[i]));
+#pragma unroll
+        for (int k = 0; k < 4; ++k) planes4<H>(e[4 * k], e[4 * k + 1], e[4 * k + 2], e[4 * k + 3], t.lo[k], t.hi[k]);
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int B0 = 16 * (KK / 2);
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t q = qw[m];
+            uint32_t lo, hi;
+            lut16((KK & 1) ? (q >> 4) & 0x0f0f0f0fu : q & 0x0f0f0f0fu, t.lo, t.hi, lo, hi);
+            interleave(lo, hi, o[2 * m], o[2 * m + 1]);
+        }
+    }
+};
+// Q4_K (gate/up, k 2048): 144-byte super-blocks: d (0-1), dmin (2-3), 12 scale bytes (4-15), codes at 16: 64-value chunk j
+// = 32 bytes at 16 + 32 j, low nibbles = sub-block 2 j, high = 2 j + 1; w = d sc q - dmin m
+template <> struct Fmt<T_Q4_K> {
+    static constexpr int GS = 4, GB = 144, TK = 2, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t h[5]; uint32_t q[9]; };   // d, dmin, scales; the stage's 32 code bytes
+    struct Tab { uint32_t lo[4], hi[4]; };
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<5>(r, go, x.h);
+        fetch<9>(r, go + 16 + 32 * ST, x.q);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<5>(x.h, go);
+        align<9>(x.q, go + 16 + 32 * ST);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        float sc, mn;
+        q4k_scale_min<2 * ST + KK / 2>(x.h, sc, mn);
+        kq_table16<H>(__fmul_rn(half_at<0>(x.h), sc), __fmul_rn(half_at<2>(x.h), mn), 0.0f, t.lo, t.hi);
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int B0 = 16 * (KK & 1);
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t q = qw[m];
+            uint32_t lo, hi;
+            lut16(KK >= 2 ? (q >> 4) & 0x0f0f0f0fu : q & 0x0f0f0f0fu, t.lo, t.hi, lo, hi);
+            interleave(lo, hi, o[2 * m], o[2 * m + 1]);
+        }
+    }
+};
+// Q5_K (gate/up and down): 176-byte super-blocks: d, dmin, 12 scale bytes, qh (16-47: bit 2 j / 2 j + 1 of byte l = the high bit
+// of value l of sub-block 2 j / 2 j + 1), codes at 48 as Q4_K's; q = nibble + 16 hbit, w = d sc q - dmin m (32 entries)
+template <> struct Fmt<T_Q5_K> {
+    static constexpr int GS = 4, GB = 176, TK = 2, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t h[5]; uint32_t qh[9]; uint32_t q[9]; };
+    struct Tab { uint32_t lo[8], hi[8]; };   // entries 0..15, then 16..31
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<5>(r, go, x.h);
+        fetch<9>(r, go + 16, x.qh);
+        fetch<9>(r, go + 48 + 32 * ST, x.q);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<5>(x.h, go);
+        align<9>(x.qh, go + 16);
+        align<9>(x.q, go + 48 + 32 * ST);
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        float sc, mn;
+        q4k_scale_min<2 * ST + KK / 2>(x.h, sc, mn);
+        const float a = __fmul_rn(half_at<0>(x.h), sc), b = __fmul_rn(half_at<2>(x.h), mn);
+        uint32_t lo0[4], hi0[4], lo1[4], hi1[4];
+        kq_table16<H>(a, b, 0.0f, lo0, hi0);
+        kq_table16<H>(a, b, 16.0f, lo1, hi1);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) { t.lo[k] = lo0[k]; t.hi[k] = hi0[k]; t.lo[4 + k] = lo1[k]; t.hi[4 + k] = hi1[k]; }
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int B0 = 16 * (KK & 1), HB = 2 * ST + (KK >= 2 ? 1 : 0);
+        const uint32_t tlo1[4] = {t.lo[4], t.lo[5], t.lo[6], t.lo[7]}, thi1[4] = {t.hi[4], t.hi[5], t.hi[6], t.hi[7]};
+        const uint32_t tlo0[4] = {t.lo[0], t.lo[1], t.lo[2], t.lo[3]}, thi0[4] = {t.hi[0], t.hi[1], t.hi[2], t.hi[3]};
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+        const uint32_t hw[4] = {dw<B0>(x.qh), dw<B0 + 4>(x.qh), dw<B0 + 8>(x.qh), dw<B0 + 12>(x.qh)};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t q = qw[m];
+            const uint32_t n = KK >= 2 ? (q >> 4) & 0x0f0f0f0fu : q & 0x0f0f0f0fu;
+            const uint32_t hm = perm(0u, 0u, ((hw[m] >> HB) & 0x01010101u) | 0x0c0c0c0cu);   // 0xff: high bit set
+            uint32_t lo0, hi0, lo1, hi1;
+            lut16(n, tlo0, thi0, lo0, hi0);
+            lut16(n, tlo1, thi1, lo1, hi1);
+            interleave((hm & lo1) | (~hm & lo0), (hm & hi1) | (~hm & hi0), o[2 * m], o[2 * m + 1]);
+        }
+    }
+};
+// q4-prefill B1 (magic-number decode, gufo-style): Q4_K / Q5_K codes (0..31) placed under the fp16 exponent byte 0x64 are
+// fp16 1024 + code; one packed subtract of 1024 (exact) and one packed FMA with the sub-block's a = fp16(d sc) and
+// -b = -fp16(dmin m) give fp16(code a - b) rounded once (the table path rounds ggml's fp32 product once: a and b are
+// new rounding points here, so B1 is gated by accuracy, not bitwise). Pseudo-types: the same block layout as Q4_K / Q5_K.
+constexpr int T_Q4_K_MG = 0x1000 | T_Q4_K, T_Q5_K_MG = 0x1000 | T_Q5_K, T_IQ4_XS_MG = 0x1000 | T_IQ4_XS, T_Q6_K_MG = 0x1000 | T_Q6_K;
+struct MgTab { uint32_t a2, b2; };   // (a, a), (-b, -b) as fp16 pairs
+template <int ST, int KK, int NW> __device__ __forceinline__ void mg_table(const uint32_t (&h)[NW], MgTab& t) {
+    float sc, mn;
+    q4k_scale_min<2 * ST + KK / 2>(h, sc, mn);
+    const __half a = __float2half_rn(__fmul_rn(half_at<0>(h), sc)), nb = __float2half_rn(-__fmul_rn(half_at<2>(h), mn));
+    t.a2 = __builtin_bit_cast(uint32_t, __halves2half2(a, a));
+    t.b2 = __builtin_bit_cast(uint32_t, __halves2half2(nb, nb));
+}
+// 4 codes (the bytes of n) -> two fp16 pair dwords (values 0, 1 and 2, 3), as interleave()'s layout
+__device__ __forceinline__ void mg4(uint32_t n, const MgTab& t, uint32_t& o0, uint32_t& o1) {
+    const __half2 k1024 = __builtin_bit_cast(__half2, 0x64006400u);
+    const __half2 a = __builtin_bit_cast(__half2, t.a2), nb = __builtin_bit_cast(__half2, t.b2);
+    const __half2 c0 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, n, 0x04010400u)), k1024);
+    const __half2 c1 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, n, 0x04030402u)), k1024);
+    o0 = __builtin_bit_cast(uint32_t, __hfma2(c0, a, nb));
+    o1 = __builtin_bit_cast(uint32_t, __hfma2(c1, a, nb));
+}
+template <> struct Fmt<T_Q4_K_MG> : Fmt<T_Q4_K> {
+    using Tab = MgTab;
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        static_assert(H, "B1: fp16 operands only");
+        mg_table<ST, KK>(x.h, t);
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int B0 = 16 * (KK & 1);
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) mg4(KK >= 2 ? (qw[m] >> 4) & 0x0f0f0f0fu : qw[m] & 0x0f0f0f0fu, t, o[2 * m], o[2 * m + 1]);
+    }
+};
+template <> struct Fmt<T_Q5_K_MG> : Fmt<T_Q5_K> {
+    using Tab = MgTab;
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        static_assert(H, "B1: fp16 operands only");
+        mg_table<ST, KK>(x.h, t);
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int B0 = 16 * (KK & 1), HB = 2 * ST + (KK >= 2 ? 1 : 0);
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+        const uint32_t hw[4] = {dw<B0>(x.qh), dw<B0 + 4>(x.qh), dw<B0 + 8>(x.qh), dw<B0 + 12>(x.qh)};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t n = KK >= 2 ? (qw[m] >> 4) & 0x0f0f0f0fu : qw[m] & 0x0f0f0f0fu;
+            mg4(n | (((hw[m] >> HB) & 0x01010101u) << 4), t, o[2 * m], o[2 * m + 1]);
+        }
+    }
+};
+// B1-IQ4 (IQ4_XS gate/up): the codebook value kv (an integer in -127..113) + 128 looked up as ONE byte plane (v_perm on
+// the 16 constant bytes, bit 3 of the code picks the half), placed under 0x64 (fp16 1152 + kv), minus 1152 (exact), times
+// fp16(dl) in one packed FMA (bias 0): fp16(kv * fp16(dl)), dl = d (ls - 32) rounded to fp16 a new rounding point (as B1)
+template <> struct Fmt<T_IQ4_XS_MG> : Fmt<T_IQ4_XS> {
+    using Tab = MgTab;
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        static_assert(H, "B1: fp16 operands only");
+        constexpr int IB = 2 * ST + KK / 2;
+        const uint32_t sh = dw<0>(x.h) >> 16;
+        const int ls = (int) (((u8<4 + IB / 2>(x.h) >> (4 * (IB % 2))) & 0xfu) | (((sh >> (2 * IB)) & 3u) << 4));
+        const __half dl = __float2half_rn(__fmul_rn(half_at<0>(x.h), (float) (ls - 32)));
+        t.a2 = __builtin_bit_cast(uint32_t, __halves2half2(dl, dl));
+        t.b2 = 0u;
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        // kv + 128 = {1, 24, 45, 63, 79, 93, 106, 118, 129, 141, 153, 166, 181, 197, 217, 241}, 4 per dword (byte 0 first)
+        constexpr uint32_t K0 = 0x3f2d1801u, K1 = 0x766a5d4fu, K2 = 0xa6998d81u, K3 = 0xf1d9c5b5u;
+        constexpr int B0 = 16 * (KK / 2);
+        const uint32_t qw[4] = {dw<B0>(x.q), dw<B0 + 4>(x.q), dw<B0 + 8>(x.q), dw<B0 + 12>(x.q)};
+        const __half2 k1152 = __builtin_bit_cast(__half2, 0x64806480u);
+        const __half2 a = __builtin_bit_cast(__half2, t.a2), z = __builtin_bit_cast(__half2, 0u);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t n = (KK & 1) ? (qw[m] >> 4) & 0x0f0f0f0fu : qw[m] & 0x0f0f0f0fu;
+            const uint32_t sel = n & 0x07070707u;
+            const uint32_t msk = perm(0u, 0u, ((n >> 3) & 0x01010101u) | 0x0c0c0c0cu);   // 0xff where code >= 8
+            const uint32_t kb = (msk & perm(K3, K2, sel)) | (~msk & perm(K1, K0, sel));
+            const __half2 c0 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, kb, 0x04010400u)), k1152);
+            const __half2 c1 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, kb, 0x04030402u)), k1152);
+            o[2 * m] = __builtin_bit_cast(uint32_t, __hfma2(c0, a, z));
+            o[2 * m + 1] = __builtin_bit_cast(uint32_t, __hfma2(c1, a, z));
+        }
+    }
+};
+// B1-Q6 (Q6_K down, k 512; layers 32-39): 210-byte super-blocks: ql (0-127: 4 low bits), qh (128-191: 2 high bits), 16 int8
+// scales (192-207, one per 16 values), d (208-209). Half n = ST / 2 of the block (128 values) reads ql[64 n ..], qh[32 n ..],
+// scales[8 n ..]; stage ST even = its values 0..63 (ql low nibbles, qh bits 0-1 / 2-3), odd = 64..127 (ql high nibbles, qh
+// bits 4-5 / 6-7); sub-step KK = 16 values: ql[64 n + 16 KK + j], qh[32 n + 16 (KK & 1) + j] at bit 4 (ST & 1) + 2 (KK >> 1),
+// scale 8 n + 4 (ST & 1) + KK. w = d sc (q - 32), q = 6 bits: fp16 1024 + q minus 1056 is q - 32 exactly, one packed FMA with
+// a = fp16(d sc) (bias 0): fp16((q - 32) fp16(d sc)), a rounded to fp16 a new rounding point (as B1). A table per sub-step (TK 1).
+template <> struct Fmt<T_Q6_K_MG> {
+    static constexpr int GS = 4, GB = 210, TK = 1, NGRID = 0;
+    static __device__ __forceinline__ void init_lds(uint32_t*, int) {}
+    static __device__ __forceinline__ void init_lds_u(uint32_t*, int) {}
+    struct R { uint32_t h[6]; uint32_t ql[17]; uint32_t qh[9]; };   // scales + d; the half's 64 ql bytes; its 32 qh bytes
+    using Tab = MgTab;
+    template <int ST> static __device__ __forceinline__ void fetch_stage(__amdgpu_buffer_rsrc_t r, uint32_t go, R& x) {
+        fetch<6>(r, go + 192, x.h);
+        fetch<17>(r, go + 64 * (ST / 2), x.ql);
+        fetch<9>(r, go + 128 + 32 * (ST / 2), x.qh);
+    }
+    template <int ST> static __device__ __forceinline__ void prep(R& x, uint32_t go) {
+        align<6>(x.h, go + 192);
+        align<17>(x.ql, go + 64 * (ST / 2));
+        align<9>(x.qh, go + 128 + 32 * (ST / 2));
+    }
+    template <int ST, int KK, bool H> static __device__ __forceinline__ void table(const R& x, const void*, Tab& t) {
+        static_assert(H, "B1: fp16 operands only");
+        constexpr int SI = 8 * (ST / 2) + 4 * (ST & 1) + KK;
+        const float sc = (float) (int8_t) u8<SI>(x.h);
+        const __half a = __float2half_rn(__fmul_rn(half_at<16>(x.h), sc));
+        t.a2 = __builtin_bit_cast(uint32_t, __halves2half2(a, a));
+        t.b2 = 0u;
+    }
+    template <int ST, int KK, bool CS = false> static __device__ __forceinline__ void values(const R& x, const void*, const Tab& t, uint32_t (&o)[8]) {
+        constexpr int QB = 16 * KK, HB = 16 * (KK & 1), SH = 4 * (ST & 1) + 2 * (KK >> 1);
+        const uint32_t qw[4] = {dw<QB>(x.ql), dw<QB + 4>(x.ql), dw<QB + 8>(x.ql), dw<QB + 12>(x.ql)};
+        const uint32_t hw[4] = {dw<HB>(x.qh), dw<HB + 4>(x.qh), dw<HB + 8>(x.qh), dw<HB + 12>(x.qh)};
+        const __half2 k1056 = __builtin_bit_cast(__half2, 0x64206420u);
+        const __half2 a = __builtin_bit_cast(__half2, t.a2), z = __builtin_bit_cast(__half2, 0u);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint32_t n = (ST & 1) ? (qw[m] >> 4) & 0x0f0f0f0fu : qw[m] & 0x0f0f0f0fu;
+            const uint32_t q = n | (((hw[m] >> SH) & 0x03030303u) << 4);
+            const __half2 c0 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, q, 0x04010400u)), k1056);
+            const __half2 c1 = __hsub2(__builtin_bit_cast(__half2, perm(0x64646464u, q, 0x04030402u)), k1056);
+            o[2 * m] = __builtin_bit_cast(uint32_t, __hfma2(c0, a, z));
+            o[2 * m + 1] = __builtin_bit_cast(uint32_t, __hfma2(c1, a, z));
+        }
+    }
+};
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 // IQ3_S (gate/up, k 2560): a group = 4 stages = one 256-value block of 110 bytes; a stage's bytes (sub-blocks
 // J = 2 ST, 2 ST + 1): d (0-1), qs (2 + 16 ST, 16), qh (66 + 2 ST, 2), signs (74 + 8 ST, 8), scales (106 + ST, 1)
 template <> struct Fmt<T_IQ3_S> {
@@ -534,18 +829,36 @@ constexpr int MQ_XB = 144;   // block_q8_1_mmq
 // fence, as CMP); bit 1 CS: IQ3_S sign masks computed in registers, no LDS table; bit 2 XR: 128-byte staged rows, their
 // 16-byte slots XOR-permuted by the row (the same bank spread as the 144-byte rows, 4 KB less LDS per buffer pair at BM 128)
 // and amax / csum in the free staging buffer, so a BM 128 gate/up item fits 3 workgroups per WGP.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// XF (q4-prefill B2): fp16 activations in (gate/up: the fp16 FFN input rows by src; down: fp16 H rows), fp16 H out of gate/up
+template <int WT, bool GU, int BM, bool H = true, int DIAG = 0, bool MQ = false, bool U2 = false, bool CMP = false, int V = 0, bool XF = false>
+__global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeom geo, const Tables tb,
+#else
 template <int WT, bool GU, int BM, bool H = true, int DIAG = 0, bool MQ = false, bool U2 = false, bool CMP = false, int V = 0>
 __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeom geo, const Tables tb,
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                                                   const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
                                                   uint8_t* __restrict__ out, float* __restrict__ dm, const MqArgs mq) {
 #if W16_DEV
     using F = Fmt<WT>;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int K = MQ ? mq.k : (GU ? W16_N : W16_FF);
+#else
     const int K = MQ ? mq.k : (GU ? 2560 : 640);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const int NST = K / 64;                     // stages
     const int NG = NST / F::GS;                 // groups
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    constexpr int NFB = GU ? W16_FF / (WROWS / 2) : W16_N / WROWS;   // (native) weight blocks per row tile
+#else
     constexpr int NFB = GU ? 640 / (WROWS / 2) : 2560 / WROWS;   // (native) weight blocks per row tile
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     constexpr int BT = BM / 16;                 // token tiles
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int ACT_LD = XF ? 2 * K : (K / 64) * AB;   // bytes per activation row (native int8 units, or fp16 values)
+#else
     const int ACT_LD = (K / 64) * AB;           // (native) bytes per activation row
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     constexpr int UPT = BM * 4 / 256;           // 16-value staging units per thread (1 or 2)
     constexpr bool LB = (V & 1) != 0, CSV = (V & 2) != 0, XR = (V & 4) != 0;
     __shared__ __attribute__((aligned(16))) __bf16 abuf[2][BM][XR ? 64 : ASTR];
@@ -657,7 +970,11 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             const uint8_t* blob = b.blob[e - b.e0];
             const uint32_t mis = (uint32_t) ((uintptr_t) blob & 3);
             wr = rsrc((const void*) ((uintptr_t) blob & ~(uintptr_t) 3),
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                      (mis + (uint32_t) (GU ? geo.up_off + W16_FF * geo.gu_row : geo.down_off + W16_N * geo.d_row) + 3u) & ~3u);
+#else
                       (mis + (uint32_t) (GU ? geo.up_off + 640 * geo.gu_row : geo.down_off + 2560 * geo.d_row) + 3u) & ~3u);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             wr2 = wr;
             if constexpr (GU) roff = mis + (uint32_t) (hi ? geo.up_off : 0) + (uint32_t) (fb * (WROWS / 2) + wv * 16 + l16) * (uint32_t) geo.gu_row;
             else roff = mis + (uint32_t) geo.down_off + (uint32_t) (fb * WROWS + lrow) * (uint32_t) geo.d_row;
@@ -686,8 +1003,13 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             for (int i = tid; i < BM * 4; i += 256) { ((uint32_t*) amax)[i] = 0u; ((int*) csum)[i] = 0; }
         }
         float rs[UPT];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if constexpr (H && !XF) {   // (XF: the rows are fp16 already)
+            // fp16 range: a row is staged times 2^-k with its largest |value| (127 x its largest scale) in [2^12, 2^13)
+#else
         if constexpr (H) {
             // fp16 range: a row is staged times 2^-k with its largest |value| (127 x its largest scale) in [2^12, 2^13)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             // and its outputs scaled back by 2^k (exact)
             if constexpr (CMP) {
                 // TPR threads a row, up to 16 scale loads each in flight; partial maxima joined across the row's lanes
@@ -747,6 +1069,20 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
 #pragma unroll
             for (int u = 0; u < UPT; ++u) rs[u] = 1.0f;
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        uint4 araw[UPT];
+        uint4 araw2[XF ? UPT : 1];   // XF: the unit's second 8 fp16 values
+        float ad[UPT];
+        auto aload = [&](int s) {
+#pragma unroll
+            for (int u = 0; u < UPT; ++u) {
+                if (urow[u] >= 16 * ntt) continue;
+                if constexpr (XF) {   // 16 fp16 values: stage s = 64 values = 128 bytes, quarter uq = 32 bytes
+                    const uint4* p = (const uint4*) (arow[u] + s * 128 + 32 * uq[u]);
+                    araw[u] = p[0];
+                    araw2[XF ? u : 0] = p[1];
+                } else if constexpr (MQ) {   // K step s / 2, its half s & 1: scales d0..d3 then 128 codes
+#else
         uint4 araw[UPT];
         float ad[UPT];
         auto aload = [&](int s) {
@@ -754,6 +1090,7 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             for (int u = 0; u < UPT; ++u) {
                 if (urow[u] >= 16 * ntt) continue;
                 if constexpr (MQ) {   // K step s / 2, its half s & 1: scales d0..d3 then 128 codes
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                     const uint8_t* p = arow[u] + (size_t) (s >> 1) * mq.xstride;
                     araw[u] = *(const uint4*) (p + 16 + 64 * (s & 1) + 16 * uq[u]);
                     ad[u] = *(const float*) (p + 4 * (2 * (s & 1) + (uq[u] >> 1)));
@@ -767,8 +1104,27 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
         auto astore = [&](int buf) {
 #pragma unroll
             for (int u = 0; u < UPT; ++u) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (urow[u] >= 16 * ntt) continue;
+                if constexpr (XF) {   // staged as loaded (the values are the fp16 operands)
+                    const uint4 a = araw[u], c = araw2[XF ? u : 0];
+                    if constexpr (XR) {
+                        uint4* slots = (uint4*) &abuf[buf][urow[u]][0];
+                        const int x = urow[u] & 7;
+                        slots[(2 * uq[u]) ^ x] = a;
+                        slots[(2 * uq[u] + 1) ^ x] = c;
+                    } else {
+                        uint4* dst = (uint4*) &abuf[buf][urow[u]][16 * uq[u]];
+                        dst[0] = a;
+                        dst[1] = c;
+                    }
+                    continue;
+                }
+                const float d = ad[u] * rs[u], nd = -128.0f * d;
+#else
                 if (urow[u] >= 16 * ntt) continue;
                 const float d = ad[u] * rs[u], nd = -128.0f * d;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 const uint32_t q[4] = {araw[u].x ^ 0x80808080u, araw[u].y ^ 0x80808080u, araw[u].z ^ 0x80808080u,
                                        araw[u].w ^ 0x80808080u};
                 uint32_t o[8];
@@ -893,7 +1249,11 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
 #pragma unroll 1
             for (int gi = 0; gi < NG; ++gi) group.template operator()<false>(gi);
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if constexpr (H && !XF) {   // undo the rows' range scale (powers of two: exact)
+#else
         if constexpr (H) {   // undo the rows' range scale (powers of two: exact)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
             for (int t = 0; t < BT; ++t) {
                 if (t >= ntt) break;
@@ -964,8 +1324,43 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                     mq.dst[o + 2 * i] = gv / (1.0f + expf(-gv)) * uv;
                 }
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        } else if constexpr (GU && XF) {
+            // B2: SwiGLU in fp32 (as the native epilogue), H stored as fp16 [slot row][W16_FF]. A lane holds features
+            // wv * 16 + 2 i + hi (i 0..7) of token row 16 t + l16; it swaps half of them with its partner lane (v_permlanex16)
+            // so that lane hi = 0 writes features 0..7 and hi = 1 features 8..15 of the wave's 16, one 16-byte store each
+            // (the same fp16 values, rounded once each)
+            _Float16* ho = (_Float16*) out;
+#pragma unroll
+            for (int t = 0; t < BT; ++t) {
+                if (t >= ntt) break;
+                const int r = 16 * t + l16;
+                uint32_t pk[4];   // halves (2 j, 2 j + 1) of this lane's 8 values
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float g0 = acc[0][t][2 * j], u0 = acc[1][t][2 * j], g1 = acc[0][t][2 * j + 1], u1 = acc[1][t][2 * j + 1];
+                    pk[j] = __builtin_bit_cast(uint32_t, __floats2half2_rn(g0 / (1.0f + __expf(-g0)) * u0, g1 / (1.0f + __expf(-g1)) * u1));
+                }
+                // hi = 0 keeps i 0..3 (features 0, 2, 4, 6) and receives the partner's i 0..3 (1, 3, 5, 7); hi = 1 keeps
+                // i 4..7 (9, 11, 13, 15) and receives the partner's i 4..7 (8, 10, 12, 14)
+                const uint32_t s0 = hi ? pk[0] : pk[2], s1 = hi ? pk[1] : pk[3];
+                const uint32_t r0 = (uint32_t) __builtin_amdgcn_permlanex16((int) s0, (int) s0, 0x76543210, 0xfedcba98, false, false);
+                const uint32_t r1 = (uint32_t) __builtin_amdgcn_permlanex16((int) s1, (int) s1, 0x76543210, 0xfedcba98, false, false);
+                const uint32_t k0 = hi ? pk[2] : pk[0], k1 = hi ? pk[3] : pk[1];
+                uint4 o;
+                if (hi) {   // (received, kept) pairs: features 8 + 2 m, 9 + 2 m
+                    o = make_uint4(perm(k0, r0, 0x05040100u), perm(k0, r0, 0x07060302u), perm(k1, r1, 0x05040100u), perm(k1, r1, 0x07060302u));
+                } else {    // (kept, received): features 2 m, 2 m + 1
+                    o = make_uint4(perm(r0, k0, 0x05040100u), perm(r0, k0, 0x07060302u), perm(r1, k1, 0x05040100u), perm(r1, k1, 0x07060302u));
+                }
+                if (r < nrows) *(uint4*) (ho + (size_t) (row0 + r) * W16_FF + fb * (WROWS / 2) + wv * 16 + 8 * hi) = o;
+            }
         } else if constexpr (GU) {
             if constexpr (XR) {   // (amax / csum live in staging buffer 1: free only now)
+#else
+        } else if constexpr (GU) {
+            if constexpr (XR) {   // (amax / csum live in staging buffer 1: free only now)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 __syncthreads();
                 for (int i = tid; i < BM * 4; i += 256) { ((uint32_t*) amax)[i] = 0u; ((int*) csum)[i] = 0; }
                 __syncthreads();
@@ -1009,7 +1404,11 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
             for (int u = tid; u < BM * 2; u += 256) {
                 const int r = u >> 1, hu = u & 1;
                 if (r >= nrows) continue;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                uint8_t* o = out + (size_t) (row0 + r) * (W16_HU * AB) + (size_t) (2 * fb + hu) * AB;
+#else
                 uint8_t* o = out + (size_t) (row0 + r) * (10 * AB) + (size_t) (2 * fb + hu) * AB;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
                 const uint4* sq = (const uint4*) &hq[r][64 * hu];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) ((uint4*) o)[j] = sq[j];
@@ -1030,7 +1429,11 @@ __global__ void __launch_bounds__(256) w16_kernel(const Batch b, const NativeGeo
                         continue;
                     }
                     float* d = MQ ? mq.dst + (int64_t) (mq.ids ? mq.ids[row0 + r] : row0 + r) * mq.ldd + fb * WROWS + wv * 32 + 16 * a + hi
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                                  : dm + (size_t) (row0 + r) * W16_N + fb * WROWS + wv * 32 + 16 * a + hi;
+#else
                                   : dm + (size_t) (row0 + r) * 2560 + fb * WROWS + wv * 32 + 16 * a + hi;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #pragma unroll
                     for (int i = 0; i < 8; ++i) d[2 * i] = acc[a][t][i];
                 }
@@ -1071,8 +1474,145 @@ bool w16_enabled(int gu_type, int d_type) {
     return on && mode != 0 && gu_type == T_IQ3_S && d_type == T_IQ4_NL;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+static std::atomic<int> g_q4_w16_set{-1}, g_q4_w16_bm{-1}, g_q4_w16_diag{-1};
+static std::atomic<int> g_q4_w16_mg{-1};
+void set_q4_w16_mg(int on) { g_q4_w16_mg.store(on, std::memory_order_relaxed); }
+void set_q4_w16_diag(int d) { g_q4_w16_diag.store(d, std::memory_order_relaxed); }
+void set_q4_w16(int on) { g_q4_w16_set.store(on, std::memory_order_relaxed); }
+void set_q4_w16_bm(int bm) { g_q4_w16_bm.store(bm, std::memory_order_relaxed); }
+int q4_w16_phases(int gu_type, int d_type) {
+    static const bool env_on = [] { const char* v = std::getenv("STRATA_PF_W16_Q4"); return v != nullptr && v[0] == '1'; }();
+    const int o = g_q4_w16_set.load(std::memory_order_relaxed);
+    if (!(o >= 0 ? o == 1 : env_on)) return 0;
+    // B1-Q6: a Q6_K down only with the magic-number decode on (there is no table decode for it)
+    static const bool env_mg = [] { const char* v = std::getenv("STRATA_PF_W16_MG"); return v != nullptr && v[0] == '1'; }();
+    const int mg_o = g_q4_w16_mg.load(std::memory_order_relaxed);
+    const bool mg = mg_o >= 0 ? mg_o == 1 : env_mg;
+    return ((gu_type == T_IQ4_XS || gu_type == T_Q4_K || gu_type == T_Q5_K) ? 1 : 0) | (d_type == T_Q5_K || (d_type == T_Q6_K && mg) ? 2 : 0);
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+static std::atomic<int> g_q4_f16{-1};
+void set_q4_f16(int on) { g_q4_f16.store(on, std::memory_order_relaxed); }
+bool q4_f16_on() {
+    static const bool env_on = [] { const char* v = std::getenv("STRATA_PF_W16_F16"); return v != nullptr && v[0] == '1'; }();
+    const int o = g_q4_f16.load(std::memory_order_relaxed);
+    return o >= 0 ? o == 1 : env_on;
+}
+bool q4_f16_covers(int gu_type, int d_type) {
+    return (gu_type == T_IQ4_XS || gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K);
+}
+bool experts_q4_f16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xh,
+                    const int32_t* src, void* hh, float* dm, void* stream) {
+    const bool gu_ok = g.gu_type == T_IQ4_XS || g.gu_type == T_Q4_K || g.gu_type == T_Q5_K;
+    const bool d_ok = g.d_type == T_Q5_K || g.d_type == T_Q6_K;
+    if (!gu_ok || !d_ok) return false;
+    if (b.e1 <= b.e0 || n <= 0) return true;
+    const hipStream_t s = (hipStream_t) stream;
+    const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+    const talus::prefill::TpTune& tu = talus::prefill::tp_tune_current();
+    const int64_t tiles = (n + TR - 1) / TR + (b.e1 - b.e0);
+    static const int env_bm = [] { const char* v = std::getenv("STRATA_PF_W16_BM"); return v ? std::atoi(v) : -1; }();
+    static const int env_per = [] { const char* v = std::getenv("STRATA_PF_W16_BLOCKS"); return v ? std::atoi(v) : 0; }();
+    const int64_t mean = n / std::max(1, n_expert);
+    const int bm_o = g_q4_w16_bm.load(std::memory_order_relaxed), bm_e = bm_o > 0 ? bm_o : env_bm;
+    const int bm = bm_e == 64 ? 64 : bm_e == 128 ? 128 : (mean >= 64 ? 128 : 64);
+    const int per = env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks;
+    const unsigned gr = (unsigned) std::min<int64_t>(tiles * (W16_N / WROWS), per > 0 ? (int64_t) sms() * per : tiles * (W16_N / WROWS));
+    const uint8_t* x8 = (const uint8_t*) xh;
+    uint8_t* h8 = (uint8_t*) hh;
+    // B2: the magic-number decoders (B1, B1-IQ4, B1-Q6) with fp16 activations in and fp16 H
+#define Q4F_GU(T, BM) w16_kernel<T, true, BM, true, 0, false, false, false, 0, true><<<gr, 256, 0, s>>>(b, g, tb, x8, src, h8, nullptr, MqArgs{})
+#define Q4F_DN(T, BM) w16_kernel<T, false, BM, true, 0, false, false, false, 0, true><<<gr, 256, 0, s>>>(b, g, tb, h8, src, nullptr, dm, MqArgs{})
+#define Q4F_B(M, T) do { if (bm == 128) M(T, 128); else M(T, 64); } while (0)
+    if (g.gu_type == T_IQ4_XS) Q4F_B(Q4F_GU, T_IQ4_XS_MG);
+    else if (g.gu_type == T_Q4_K) Q4F_B(Q4F_GU, T_Q4_K_MG);
+    else Q4F_B(Q4F_GU, T_Q5_K_MG);
+    if (g.d_type == T_Q6_K) Q4F_B(Q4F_DN, T_Q6_K_MG);
+    else Q4F_B(Q4F_DN, T_Q5_K_MG);
+#undef Q4F_GU
+#undef Q4F_DN
+#undef Q4F_B
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "prefill experts (fp16 in / fp16 H, q4): %s\n", hipGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                         const int32_t* src, void* ha, float* dm, void* stream, int phase, bool force) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // q4-prefill L1a: a Qwen4 layer's halves on the fp16-operand kernels (phase 1 gate/up, 2 down, 0 both; the caller runs
+    // the other half on the int8 kernels: H is the native int8 layout either way)
+    if (const int q4p = q4_w16_phases(g.gu_type, g.d_type); q4p != 0) {
+        if (!force) return false;   // only experts_native's per-half calls (the other half stays on the int8 kernels)
+        const bool want_gu = phase != 2 && (q4p & 1), want_d = phase != 1 && (q4p & 2);
+        if (!want_gu && !want_d) return false;
+        if (b.e1 <= b.e0 || n <= 0) return true;
+        const hipStream_t s = (hipStream_t) stream;
+        const Tables tb = tables(const_cast<void*>(scratch), n_expert);
+        const talus::prefill::TpTune& tu = talus::prefill::tp_tune_current();
+        const int64_t tiles = (n + TR - 1) / TR + (b.e1 - b.e0);
+        static const int env_bm = [] { const char* v = std::getenv("STRATA_PF_W16_BM"); return v ? std::atoi(v) : -1; }();
+        static const int env_per = [] { const char* v = std::getenv("STRATA_PF_W16_BLOCKS"); return v ? std::atoi(v) : 0; }();
+        static const int diag_env = [] { const char* v = std::getenv("STRATA_PF_W16_DIAG"); return v ? std::atoi(v) : 0; }();
+        const int diag_o = g_q4_w16_diag.load(std::memory_order_relaxed), diag = diag_o >= 0 ? diag_o : diag_env;
+        const int64_t mean = n / std::max(1, n_expert);
+        const int bm_o = g_q4_w16_bm.load(std::memory_order_relaxed), bm_e = bm_o > 0 ? bm_o : env_bm;
+        const int bm = bm_e == 64 ? 64 : bm_e == 128 ? 128 : (mean >= 64 ? 128 : 64);
+        const int per = env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks;
+        const unsigned gr = (unsigned) std::min<int64_t>(tiles * (W16_N / WROWS), per > 0 ? (int64_t) sms() * per : tiles * (W16_N / WROWS));
+        const uint8_t* xa8 = (const uint8_t*) xa;
+        uint8_t* ha8 = (uint8_t*) ha;
+#define Q4W_GU(T, BM, DG) w16_kernel<T, true, BM, true, DG><<<gr, 256, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr, MqArgs{})
+#define Q4W_GUB(T, DG) do { if (bm == 128) Q4W_GU(T, 128, DG); else Q4W_GU(T, 64, DG); } while (0)
+#define Q4W_GUD(T) do { if (diag == 1) Q4W_GUB(T, 1); else if (diag == 2) Q4W_GUB(T, 2); else Q4W_GUB(T, 0); } while (0)
+        // B1 (STRATA_PF_W16_MG=1): the magic-number decode for Q4_K / Q5_K, and for IQ4_XS after a one-plane int8 codebook lookup
+        static const bool env_mg = [] { const char* v = std::getenv("STRATA_PF_W16_MG"); return v != nullptr && v[0] == '1'; }();
+        const int mg_o = g_q4_w16_mg.load(std::memory_order_relaxed);
+        const bool mg = mg_o >= 0 ? mg_o == 1 : env_mg;
+        if (want_gu) {
+            if (g.gu_type == T_IQ4_XS) { if (mg) Q4W_GUD(T_IQ4_XS_MG); else Q4W_GUD(T_IQ4_XS); }
+            else if (g.gu_type == T_Q4_K) { if (mg) Q4W_GUD(T_Q4_K_MG); else Q4W_GUD(T_Q4_K); }
+            else { if (mg) Q4W_GUD(T_Q5_K_MG); else Q4W_GUD(T_Q5_K); }
+        }
+        if (want_d && mg && g.d_type == T_Q6_K) {
+            if (diag == 1) { if (bm == 128) w16_kernel<T_Q6_K_MG, false, 128, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                             else w16_kernel<T_Q6_K_MG, false, 64, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else if (diag == 2) { if (bm == 128) w16_kernel<T_Q6_K_MG, false, 128, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                                  else w16_kernel<T_Q6_K_MG, false, 64, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else { if (bm == 128) w16_kernel<T_Q6_K_MG, false, 128, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                   else w16_kernel<T_Q6_K_MG, false, 64, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+        } else if (want_d && mg) {
+            if (diag == 1) { if (bm == 128) w16_kernel<T_Q5_K_MG, false, 128, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                             else w16_kernel<T_Q5_K_MG, false, 64, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else if (diag == 2) { if (bm == 128) w16_kernel<T_Q5_K_MG, false, 128, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                                  else w16_kernel<T_Q5_K_MG, false, 64, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else { if (bm == 128) w16_kernel<T_Q5_K_MG, false, 128, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                   else w16_kernel<T_Q5_K_MG, false, 64, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+        } else if (want_d) {
+            if (diag == 1) { if (bm == 128) w16_kernel<T_Q5_K, false, 128, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                             else w16_kernel<T_Q5_K, false, 64, true, 1><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else if (diag == 2) { if (bm == 128) w16_kernel<T_Q5_K, false, 128, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                                  else w16_kernel<T_Q5_K, false, 64, true, 2><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+            else { if (bm == 128) w16_kernel<T_Q5_K, false, 128, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{});
+                   else w16_kernel<T_Q5_K, false, 64, true, 0><<<gr, 256, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, MqArgs{}); }
+        }
+#undef Q4W_GU
+#undef Q4W_GUB
+#undef Q4W_GUD
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            std::fprintf(stderr, "prefill experts (fp16, q4): %s\n", hipGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     if (!(force || w16_enabled(g.gu_type, g.d_type)) || g.gu_type != T_IQ3_S || g.d_type != T_IQ4_NL) return false;
     if (b.e1 <= b.e0 || n <= 0) return true;
     const talus::prefill::TpTune& tu = talus::prefill::tp_tune_current();
@@ -1102,7 +1642,11 @@ bool experts_native_w16(const Batch& b, const NativeGeom& g, int n_expert, int64
     // 64-row items keep 2 blocks per CU on the persistent grid)
     auto grid = [&](int bm) {
         const int per = env_per > 0 ? env_per : bm == 128 ? tu.pf_w16_blocks128 : tu.pf_w16_blocks;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        return (unsigned) std::min<int64_t>(tiles * (W16_N / WROWS), per > 0 ? (int64_t) sms() * per : tiles * (W16_N / WROWS));
+#else
         return (unsigned) std::min<int64_t>(tiles * 10, per > 0 ? (int64_t) sms() * per : tiles * 10);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     };
     const unsigned g_gu = grid(bm_gu), g_d = grid(bm_d);
     // STRATA_PF_W16_BF16=1: bf16 operands (8-bit mantissa) instead of fp16 (11-bit, the default for higher mantissa

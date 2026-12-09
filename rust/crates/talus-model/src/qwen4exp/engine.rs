@@ -25,7 +25,7 @@ use crate::qwen4exp::ffi::{
     FnRequestStop, Qwen4ExpKernels, TkQwen4ExpGenCtx, TkQwen4ExpGenInfo, TkQwen4ExpReqSampling,
     TkQwen4ExpRustDriver, TkQwen4ExpServeCtx, TkQwen4ExpServeInfo,
 };
-use crate::qwen4exp::kld_flags::{split_rust_only_flags, KldCliOpts}; // qwen4exp-p5
+use crate::qwen4exp::kld_flags::{split_rust_only_flags, split_vision_flags, KldCliOpts}; // qwen4exp-p5
 use crate::qwen4exp::skeleton::{LayerDumpHarness, Qwen4ExpModelConfig, Qwen4ExpRustEngine};
 use crate::qwen4exp::spec::{parse_logit_bias, DraftPolicy, SuffixDrafter};
 use crate::qwen4exp::state::{compute_prompt_cuts, prompt_end_checkpoint};
@@ -43,6 +43,10 @@ struct StdinShared {
 struct StdinReader {
     shared: Option<Arc<StdinShared>>,
     current_line: CString,
+    /// Qwen4 images on the C++ serve loop: the GENI pixel-form line `next_line` handed out last and its frame (None after
+    /// any other line), for `cb_geni_pixels`
+    #[cfg(feature = "qwen4_35b")]
+    px_frame: Option<(String, Vec<u8>)>,
 }
 
 impl StdinReader {
@@ -50,6 +54,8 @@ impl StdinReader {
         Self {
             shared: None,
             current_line: CString::new("").unwrap(),
+            #[cfg(feature = "qwen4_35b")]
+            px_frame: None,
         }
     }
 
@@ -139,6 +145,10 @@ impl StdinReader {
         }
         if let Some((s, _frame)) = guard.0.pop_front() {
             drop(guard);
+            #[cfg(feature = "qwen4_35b")]
+            {
+                self.px_frame = _frame.map(|f| (s.clone(), f));
+            }
             let clean: Vec<u8> = s.into_bytes().into_iter().filter(|&b| b != 0).collect();
             let len = clean.len();
             self.current_line = unsafe { CString::from_vec_unchecked(clean) };
@@ -433,6 +443,44 @@ struct SpecState {
     lookup_chain_min: i32,
     sfx: SuffixDrafter,
     policy: DraftPolicy,
+    /// STRATA_SPEC_SEED_ISOLATE (opt-in, drafter track): 1 = a seeded request starts from the policy's fixed priors and
+    /// its learning is dropped afterwards, so its windows (and sampled text) do not depend on earlier requests;
+    /// 2 = every request does (per-request statistics); 0/unset = shared across requests.  Qwen4 build only.
+    #[cfg(feature = "qwen4_35b")]
+    iso: u8,
+    /// the shared policy, parked while a seeded request runs on fresh priors
+    #[cfg(feature = "qwen4_35b")]
+    saved: Option<DraftPolicy>,
+}
+
+#[cfg(feature = "qwen4_35b")]
+fn seed_isolate_mode() -> u8 {
+    match std::env::var("STRATA_SPEC_SEED_ISOLATE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether this request runs on per-request draft statistics (STRATA_SPEC_SEED_ISOLATE).
+#[cfg(feature = "qwen4_35b")]
+fn isolate_request(mode: u8, seeded: bool) -> bool {
+    mode == 2 || (mode == 1 && seeded)
+}
+
+#[cfg(feature = "qwen4_35b")]
+impl SpecState {
+    /// A request starts: put back the shared policy if the previous request ran isolated, then isolate this one when
+    /// it is seeded and STRATA_SPEC_SEED_ISOLATE=1.
+    fn begin_request(&mut self, seeded: bool) {
+        if let Some(p) = self.saved.take() {
+            self.policy = p;
+        }
+        if isolate_request(self.iso, seeded) {
+            self.saved = Some(self.policy.clone());
+            self.policy.reset_stats();
+        }
+    }
 }
 
 impl SpecState {
@@ -454,9 +502,22 @@ impl SpecState {
             lookup_chain_min,
             sfx: SuffixDrafter::new(min_match, 64, capacity_tokens.max(1024)),
             policy: DraftPolicy::new(max_t, 0.05),
+            #[cfg(feature = "qwen4_35b")]
+            iso: seed_isolate_mode(),
+            #[cfg(feature = "qwen4_35b")]
+            saved: None,
         }
     }
 }
+
+/// Factory hook allowing `talus-cli` to construct the native HIP vision encoder (`talus-vision`)
+/// without creating a cyclic dependency from `talus-model` to `talus-vision`.
+pub type VisionEncoderFactory =
+    fn(
+        mmproj_path: &std::path::Path,
+        max_tokens: i32,
+        max_rows: i64,
+    ) -> Result<Box<dyn crate::qwen4exp::vision::ImageEncoder>, String>;
 
 pub struct Qwen4ExpDriverState {
     stdin_reader: StdinReader,
@@ -464,7 +525,14 @@ pub struct Qwen4ExpDriverState {
     kernels: Qwen4ExpKernels,
     cpp_engine: bool,
     spec: Option<SpecState>,
+    vision_encoder: Option<Box<dyn crate::qwen4exp::vision::ImageEncoder>>,
     pub rust_engine: Qwen4ExpRustEngine,
+    /// set by the C++ loop (set_request_seeded) before reset_request_spec: the request has an explicit seed > 0
+    #[cfg(feature = "qwen4_35b")]
+    req_seeded: bool,
+    /// Qwen4 images on the C++ serve loop: the current request's pictures in host memory (cb_geni_pixels)
+    #[cfg(feature = "qwen4_35b")]
+    px_host: crate::qwen4exp::vision_cpp::HostPictures,
 }
 
 impl Qwen4ExpDriverState {
@@ -488,7 +556,12 @@ impl Qwen4ExpDriverState {
             kernels,
             cpp_engine,
             spec: None,
+            vision_encoder: None,
             rust_engine,
+            #[cfg(feature = "qwen4_35b")]
+            req_seeded: false,
+            #[cfg(feature = "qwen4_35b")]
+            px_host: Default::default(),
         }
     }
 
@@ -502,6 +575,10 @@ impl Qwen4ExpDriverState {
             plan_prompt_cuts: Some(cb_plan_prompt_cuts),
             init_spec: Some(cb_init_spec),
             reset_request_spec: Some(cb_reset_request_spec),
+            #[cfg(feature = "qwen4_35b")]
+            set_request_seeded: Some(cb_set_request_seeded),
+            #[cfg(feature = "qwen4_35b")]
+            geni_pixels: Some(cb_geni_pixels),
             plan_decode_window: Some(cb_plan_decode_window),
             append_emitted_token: Some(cb_append_emitted_token),
             observe_decode_round: Some(cb_observe_decode_round),
@@ -691,6 +768,87 @@ unsafe extern "C" fn cb_init_spec(
     ));
 }
 
+#[cfg(feature = "qwen4_35b")]
+unsafe extern "C" fn cb_set_request_seeded(user_data: *mut c_void, seeded: c_int) {
+    let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
+    state.req_seeded = seeded != 0;
+}
+
+/// Qwen4 images on the C++ serve loop (talus_qwen4exp_kernels.h `geni_pixels`; vision_cpp.rs): the pictures of the GENI
+/// pixel-form line the loop is handling, encoded in process, rows in host memory until the next call.
+#[cfg(feature = "qwen4_35b")]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn cb_geni_pixels(
+    user_data: *mut c_void,
+    img_keys: *const u64,
+    n_keys: usize,
+    n_embd: i64,
+    out_rows: *mut *const f32,
+    out_grids: *mut *const i64,
+    out_n_images: *mut usize,
+    out_ms: *mut c_double,
+    err: *mut c_char,
+    err_cap: usize,
+) -> c_int {
+    let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
+    let fail = |e: &str| -> c_int {
+        if !err.is_null() && err_cap > 0 {
+            let b: Vec<u8> = e.bytes().filter(|&c| c != 0 && c != b'\n').collect();
+            let n = b.len().min(err_cap - 1);
+            std::ptr::copy_nonoverlapping(b.as_ptr().cast::<c_char>(), err, n);
+            *err.add(n) = 0;
+        }
+        0
+    };
+    if out_rows.is_null() || out_grids.is_null() || out_n_images.is_null() || out_ms.is_null() {
+        return fail("the image encoder call is malformed");
+    }
+    let keys: &[u64] = if img_keys.is_null() || n_keys == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(img_keys, n_keys)
+    };
+    // the frame belongs to this line only: taken, so a later call without a new pixel line has none
+    let taken = state.stdin_reader.px_frame.take();
+    let (line, frame) = match taken.as_ref() {
+        Some((l, f)) => (l.as_str(), Some(&f[..])),
+        None => ("", None),
+    };
+    if state.vision_encoder.is_none() {
+        // the test encoder (TALUS_VISION_MOCK=<dir>, vision.rs MockEncoder): rows by picture key from SVE1 files
+        if let Some(dir) = std::env::var_os("TALUS_VISION_MOCK") {
+            state.vision_encoder = Some(Box::new(crate::qwen4exp::vision::MockEncoder::new(
+                std::path::PathBuf::from(dir),
+                n_embd,
+                std::env::var("TALUS_VISION_MOCK_MAX_ROWS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(16384),
+            )));
+        }
+    }
+    let Some(enc) = state.vision_encoder.as_mut() else {
+        return fail("this engine has no image encoder");
+    };
+    match crate::qwen4exp::vision_cpp::encode_to_host(
+        enc.as_mut(),
+        line,
+        frame,
+        keys,
+        n_embd,
+        &mut state.px_host,
+    ) {
+        Ok(()) => {
+            *out_rows = state.px_host.rows.as_ptr();
+            *out_grids = state.px_host.grids.as_ptr();
+            *out_n_images = state.px_host.grids.len() / 3;
+            *out_ms = state.px_host.vision_ms;
+            1
+        }
+        Err(e) => fail(&e),
+    }
+}
+
 unsafe extern "C" fn cb_reset_request_spec(
     user_data: *mut c_void,
     prompt_ids: *const i64,
@@ -699,9 +857,13 @@ unsafe extern "C" fn cb_reset_request_spec(
     n_produced: usize,
 ) {
     let state = &mut *user_data.cast::<Qwen4ExpDriverState>();
+    #[cfg(feature = "qwen4_35b")]
+    let seeded = std::mem::take(&mut state.req_seeded);
     let Some(ref mut spec) = state.spec else {
         return;
     };
+    #[cfg(feature = "qwen4_35b")]
+    spec.begin_request(seeded);
     spec.sfx.reset();
     if !prompt_ids.is_null() && n_prompt > 0 {
         let p_slice = std::slice::from_raw_parts(prompt_ids, n_prompt);
@@ -1051,6 +1213,8 @@ unsafe extern "C" fn cb_run_serve_loop(
     let k = state.kernels;
     let mut info = TkQwen4ExpServeInfo::default();
     (k.serve_get_info)(ctx, &mut info);
+    #[cfg(feature = "qwen4_35b")]
+    crate::qwen4exp::state::q4_set_prefill_chunk(info.prefill_chunk);
     // S12-v: GENI (--vision) in this loop: optional entries (a library without them keeps refusing GENI here,
     // and generate.cpp only hands --vision engines over with TALUS_FN_RUST_VISION=1)
     let vis = VisionFfi::load();
@@ -1072,6 +1236,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(16384),
             )));
+        } else {
+            encoder = state.vision_encoder.take();
         }
         if let Some(e) = encoder.as_ref() {
             if e.n_embd() != vinfo[2] {
@@ -1119,6 +1285,8 @@ unsafe extern "C" fn cb_run_serve_loop(
     let eos_slice = &info.eos_ids[..info.n_eos.min(16)];
     let chain_fixed = std::env::var_os("STRATA_LOOKUP_CHAIN_FIXED").is_some();
     let mut copy = FnCopy::from_env();
+    #[cfg(feature = "qwen4_35b")]
+    let mut copy_saved: Option<([f64; 4], [f64; 4])> = None;
     if copy.is_some() {
         eprintln!(
             "talus copy: long-span copy drafts on (verify window {}, MTP windows {}; TALUS_COPY=0 turns them off)",
@@ -1277,9 +1445,11 @@ unsafe extern "C" fn cb_run_serve_loop(
                 fail("the image encoder event could not be created");
                 continue;
             }
+            let t_vis = std::time::Instant::now();
             let res = enc.encode(&imgs, std::ptr::null_mut(), done);
             // the prompt path's stream waits on `done` through a host wait here (one per request; the copy is the work)
             let synced = unsafe { hip_sys::hipEventSynchronize(done as _) } == hip_sys::hipSuccess;
+            let vision_ms = t_vis.elapsed().as_secs_f64() * 1e3;
             unsafe { hip_sys::hipEventDestroy(done as _) };
             let max_rows = enc.max_rows();
             _pic_guard = PicGuard(Some(enc));
@@ -1387,6 +1557,8 @@ unsafe extern "C" fn cb_run_serve_loop(
                 mrope: Vec::new(),
                 keys,
             });
+            println!("VMS {vision_ms:.1}");
+            let _ = std::io::stdout().flush();
         } else
         // S12-v: the GENI block (generate.cpp 12880-12972): positions, rows, keys; ERR resets to the identity
         if vision {
@@ -1673,7 +1845,11 @@ unsafe extern "C" fn cb_run_serve_loop(
         let mut cbuf = vec![0i32; s_cap];
 
         let sfx_on = info.suffix_draft > 0 || info.lookup_chain > 0;
+        #[cfg(feature = "qwen4_35b")]
+        let seeded = parsed.seed > 0;
         if let Some(ref mut spec) = state.spec {
+            #[cfg(feature = "qwen4_35b")]
+            spec.begin_request(seeded);
             if sfx_on {
                 spec.sfx.reset();
                 for &id in &parsed.ids {
@@ -1684,6 +1860,17 @@ unsafe extern "C" fn cb_run_serve_loop(
         let sampled = parsed.temperature > 0.0;
         if let Some(fc) = copy.as_mut() {
             let ids: Vec<i32> = parsed.ids.iter().map(|&t| t as i32).collect();
+            // STRATA_SPEC_SEED_ISOLATE: the copy acceptance counts are shared across requests too (Qwen4 build only)
+            #[cfg(feature = "qwen4_35b")]
+            {
+                if let Some(st) = copy_saved.take() {
+                    fc.cp.set_accept_stats(st);
+                }
+                if isolate_request(seed_isolate_mode(), seeded) {
+                    copy_saved = Some(fc.cp.accept_stats());
+                    fc.cp.set_accept_stats(([0.0; 4], [0.0; 4]));
+                }
+            }
             fc.begin(&ids);
         }
 
@@ -2435,6 +2622,18 @@ unsafe extern "C" fn cb_run_generate_loop(
 
 /// Entry point invoked by `talus-cli` when a Flash-Next (`qwen4exp`) model or `--pack` is specified.
 pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
+    run_qwen4exp_cli_with_vision(argv, None)
+}
+
+/// Entry point with an optional native HIP vision encoder factory (`talus-vision`).
+///
+/// When `--mmproj` (or `TALUS_VISION_MMPROJ`) is set and the Rust Flash-Next driver is active,
+/// the vision encoder is constructed BEFORE `run_with_rust_driver` so its resident weights,
+/// work buffer, and fixed I/O slots are accounted for before C++ probes free device memory.
+pub fn run_qwen4exp_cli_with_vision<S: AsRef<str>>(
+    argv: &[S],
+    vision_factory: Option<VisionEncoderFactory>,
+) -> i32 {
     if let Some((lhs, rhs)) = parse_fn_dump_compare_args(argv) {
         match LayerDumpHarness::compare_dirs(std::path::Path::new(&lhs), std::path::Path::new(&rhs))
         {
@@ -2475,22 +2674,184 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     }
 
     // ---- qwen4exp-p5: Rust-only --logits-out / --kld-in / --kld-top (kld_flags.rs) ----
-    let (argv, kld_opts) = if cpp_engine {
+    // ---- Rust-only --mmproj / --vision-max-tokens / --vision-max-rows ----
+    // Every build but Qwen4's: this statement is merge9b's, token for token (the default talus-cli must not change).
+    #[cfg(not(feature = "qwen4_35b"))]
+    let (mut argv, kld_opts, vis_opts) = if cpp_engine {
+        let (_, vo) = match split_vision_flags(argv) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("talus-qwen4exp: {e}");
+                return 2;
+            }
+        };
+        if vo.mmproj.is_some() {
+            eprintln!(
+                "talus-qwen4exp: --mmproj requires the Rust Flash-Next engine (remove --cpp-engine / TALUS_FN_RUST=0)"
+            );
+            return 2;
+        }
         (
             argv.iter()
                 .map(|a| a.as_ref().to_string())
                 .collect::<Vec<_>>(),
             KldCliOpts::default(),
+            vo,
         )
     } else {
-        match split_rust_only_flags(argv) {
-            Ok((a, o)) => (widen_verify_for_copy(a), o),
+        let (a, o) = match split_rust_only_flags(argv) {
+            Ok(x) => x,
             Err(e) => {
                 eprintln!("talus-qwen4exp: {e}");
                 return 2;
             }
-        }
+        };
+        let (a, vo) = match split_vision_flags(&a) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("talus-qwen4exp: {e}");
+                return 2;
+            }
+        };
+        (widen_verify_for_copy(a), o, vo)
     };
+    #[cfg(feature = "qwen4_35b")]
+    let (mut argv, kld_opts, vis_opts) = if cpp_engine {
+        // Qwen4  ): the C++ engine takes images (its own GENI block + cb_geni_pixels), so --mmproj is accepted and
+        // the vision flags, which generate.cpp's parser does not know, are taken off its argv. Without them: the same argv.
+        let (sv, vo) = match split_vision_flags(argv) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("talus-qwen4exp: {e}");
+                return 2;
+            }
+        };
+        (sv, KldCliOpts::default(), vo)
+    } else {
+        let (a, o) = match split_rust_only_flags(argv) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("talus-qwen4exp: {e}");
+                return 2;
+            }
+        };
+        let (a, vo) = match split_vision_flags(&a) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("talus-qwen4exp: {e}");
+                return 2;
+            }
+        };
+        (widen_verify_for_copy(a), o, vo)
+    };
+
+    let mut vision_encoder: Option<Box<dyn crate::qwen4exp::vision::ImageEncoder>> = None;
+    // Qwen4 images on the C++ engine  ): only with an explicit --mmproj (no environment fallback, except the test
+    // mock TALUS_VISION_MOCK, which cb_geni_pixels builds on first use and which still needs --vision: a run config without a
+    // vision block starts exactly the engine it started before). The encoder is built before the C++ side sizes
+    // its caches, as on the Rust engine below; `--vision` gives generate.cpp its M-RoPE table and GENI.
+    #[cfg(feature = "qwen4_35b")]
+    if cpp_engine {
+        if let Some(mmproj_path) = vis_opts.mmproj.clone() {
+            if !argv.iter().any(|a| a == "--vision") {
+                argv.push("--vision".to_string());
+            }
+            let Some(factory) = vision_factory else {
+                eprintln!(
+                    "talus-qwen4exp: --mmproj specified but this binary was built without a native vision encoder"
+                );
+                return 1;
+            };
+            if let Some(dev) = vis_opts.device {
+                // SAFETY: plain HIP device selection before any allocation.
+                unsafe {
+                    let _ = hip_sys::hipSetDevice(dev);
+                }
+            }
+            let max_tokens = vis_opts.max_tokens.unwrap_or(1024);
+            let max_rows = vis_opts.max_rows.unwrap_or(4096).max(max_tokens as i64);
+            match factory(&mmproj_path, max_tokens, max_rows) {
+                Ok(enc) => {
+                    eprintln!(
+                        "talus-qwen4exp: native HIP vision encoder ready for the C++ engine (mmproj={}, max_tokens={}, max_rows={}, n_embd={})",
+                        mmproj_path.display(),
+                        max_tokens,
+                        max_rows,
+                        enc.n_embd()
+                    );
+                    vision_encoder = Some(enc);
+                }
+                Err(e) => {
+                    eprintln!("talus-qwen4exp: vision encoder init failed: {e}");
+                    return 1;
+                }
+            }
+        }
+    }
+    if !cpp_engine {
+        let mmproj = vis_opts.mmproj.or_else(|| {
+            std::env::var_os("TALUS_VISION_MMPROJ")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+        if let Some(mmproj_path) = mmproj {
+            if !argv.iter().any(|a| a == "--vision") {
+                argv.push("--vision".to_string());
+            }
+            if std::env::var_os("TALUS_FN_RUST_VISION").is_none() {
+                std::env::set_var("TALUS_FN_RUST_VISION", "1");
+            }
+            if std::env::var_os("TALUS_VISION_MOCK").is_none() {
+                let Some(factory) = vision_factory else {
+                    eprintln!(
+                        "talus-qwen4exp: --mmproj specified but this binary was built without a native vision encoder"
+                    );
+                    return 1;
+                };
+                if let Some(dev) = vis_opts.device {
+                    // SAFETY: plain HIP device selection before any allocation.
+                    unsafe {
+                        let _ = hip_sys::hipSetDevice(dev);
+                    }
+                }
+                let max_tokens = vis_opts
+                    .max_tokens
+                    .or_else(|| {
+                        std::env::var("TALUS_VISION_MAX_TOKENS")
+                            .ok()
+                            .and_then(|v| v.parse::<i32>().ok())
+                            .filter(|&n| n > 0)
+                    })
+                    .unwrap_or(1024);
+                let max_rows = vis_opts
+                    .max_rows
+                    .or_else(|| {
+                        std::env::var("TALUS_VISION_MAX_ROWS")
+                            .ok()
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .filter(|&n| n > 0)
+                    })
+                    .unwrap_or(4096)
+                    .max(max_tokens as i64);
+                match factory(&mmproj_path, max_tokens, max_rows) {
+                    Ok(enc) => {
+                        eprintln!(
+                            "talus-qwen4exp: native HIP vision encoder ready (mmproj={}, max_tokens={}, max_rows={}, n_embd={})",
+                            mmproj_path.display(),
+                            max_tokens,
+                            max_rows,
+                            enc.n_embd()
+                        );
+                        vision_encoder = Some(enc);
+                    }
+                    Err(e) => {
+                        eprintln!("talus-qwen4exp: vision encoder init failed: {e}");
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
 
     let mut c_strings = Vec::with_capacity(argv.len());
     for arg in &argv {
@@ -2503,6 +2864,7 @@ pub fn run_qwen4exp_cli<S: AsRef<str>>(argv: &[S]) -> i32 {
     c_ptrs.push(std::ptr::null());
 
     let mut driver_state = Qwen4ExpDriverState::new(kernels, cpp_engine);
+    driver_state.vision_encoder = vision_encoder;
     driver_state.rust_engine.piece6_kld_flags.set_opts(kld_opts);
     let c_driver = driver_state.build_c_driver();
 

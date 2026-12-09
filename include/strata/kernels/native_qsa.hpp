@@ -32,4 +32,13 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse (STRATA_MTP_QFUSE): as native_qsa_rms_norm_weighted / native_qsa_gate_apply, plus the q8_1 image of the
+// output (bit for bit what native_quantize_q8_1(output, x_q8_1, n_cols, n_rows) writes) in the same launch.
+// n_cols (gate: n_head * head_dim) must be a multiple of 32.
+void native_qsa_rms_norm_weighted_q8_1(const float* input, const float* gamma, float* output, void* x_q8_1,
+                                       int n_cols, int n_rows, float epsilon, void* stream);
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, float* output, void* x_q8_1,
+                                int n_head, int head_dim, void* stream);
+#endif
 } // namespace strata::kernels

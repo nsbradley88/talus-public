@@ -1,4 +1,4 @@
-//! The five models and their options. Sources: docs/MODELS.md (files, shipped arguments, kill switches, opt-ins,
+//! The seven models and their options. Sources: docs/MODELS.md (files, shipped arguments, kill switches, opt-ins,
 //! memory) and the release configuration (speculative sampling default on, Laguna verify GEMM and MiMo IQ1_M
 //! opt-ins kept off after failing the quality gate).
 //!
@@ -773,6 +773,188 @@ const LAG_OPTIONS: &[TuneOption] = &[
     },
 ];
 
+// ----------------------------------------------------------------------------------------- DeepSeek-V4.1-Flash
+
+const DS_CTX: [Choice; 3] = [
+    Choice {
+        value: "16384",
+        label: "16K",
+        edits: &[Edit::Arg("--max-context", "16384")],
+    },
+    Choice {
+        value: "32768",
+        label: "32K",
+        edits: &[Edit::Arg("--max-context", "32768")],
+    },
+    Choice {
+        value: "65536",
+        label: "64K",
+        edits: &[],
+    },
+];
+
+const DS_PROFILE: [Choice; 3] = [
+    Choice {
+        value: "edit",
+        label: "Code and edits",
+        edits: &[],
+    },
+    Choice {
+        value: "chat",
+        label: "Chat",
+        edits: &[Edit::Arg("--ds-profile", "chat")],
+    },
+    Choice {
+        value: OFF,
+        label: "Off (v0.1.9 engine defaults)",
+        edits: &[Edit::Arg("--ds-profile", "off")],
+    },
+];
+
+const DS_SPEC: [Choice; 2] = toggle(&[
+    Edit::Env("TALUS_DS_SERVE_PLD", "0"),
+    Edit::Env("TALUS_DS_DSPARK", "0"),
+]);
+const DS_NUM: [Choice; 2] = toggle(&[
+    Edit::Env("TALUS_DS_PF_TRIM", "0"),
+    Edit::Env("TALUS_DS_PF_F16", "0"),
+]);
+
+/// Qwen4-35B-A3B context: 256K, the largest window that validated (operator 12-05 11:21Z "largest that validates";
+/// the laptop ctxsweep2: MemAvailable >= 85 GiB with the drafter, decode flat, needle 15/15 at 200K). The run config writes
+/// it, so 256K is the no-edit choice; the other validated windows stay as choices.
+const Q4_CTX: [Choice; 4] = [
+    Choice {
+        value: "32768",
+        label: "32K",
+        edits: &[Edit::Arg("--max-context", "32768")],
+    },
+    Choice {
+        value: "98304",
+        label: "96K",
+        edits: &[Edit::Arg("--max-context", "98304")],
+    },
+    Choice {
+        value: "131072",
+        label: "128K",
+        edits: &[Edit::Arg("--max-context", "131072")],
+    },
+    Choice {
+        value: "262144",
+        label: "256K",
+        edits: &[],
+    },
+];
+
+/// Qwen4-35B-A3B prompt path (operator 12-05 10:15Z "Ship C3 as default"): C3 is the engine's in-code Qwen4 default
+/// (RC 79ee1e092), so the run config sets nothing; the reference choice sets STRATA_Q4_PREFILL_REFERENCE=1. Both passed
+/// gate v2.1 on both frozen panels.
+const Q4_PREFILL: [Choice; 2] = [
+    Choice {
+        value: "c3",
+        label: "Fast (C3, default)",
+        edits: &[],
+    },
+    Choice {
+        value: "reference",
+        label: "Reference",
+        edits: &[Edit::Env("STRATA_Q4_PREFILL_REFERENCE", "1")],
+    },
+];
+
+// Qwen4-35B-A3B (Talus 2.0): the qwen4exp engine at its own compiled geometry (bin/qwen4/). Options are the two
+// exact ones until its tuning settles the rest (rd/v2.0-prep/release/QWEN4-INCLUSION.md).
+const Q4_OPTIONS: &[TuneOption] = &[
+    TuneOption {
+        id: "context",
+        label: "Context length",
+        description: CTX_DESC,
+        tradeoff: CTX_TRADE,
+        switch: "--max-context N",
+        group: Group::Common,
+        quality: Quality::Exact,
+        default: "262144",
+        choices: &Q4_CTX,
+        requires: None,
+    },
+    TuneOption {
+        id: "spec",
+        label: "Speculative decoding",
+        description:
+            "The MTP head guesses the next few tokens and the model checks them all in one pass.",
+        tradeoff: "Off: answers come out much slower. The output is identical either way.",
+        switch: "--mtp DIR (off: without --mtp, --spec 2 --suffix-draft 0 TALUS_COPY=0)",
+        group: Group::Common,
+        quality: Quality::Exact,
+        default: ON,
+        choices: &FN_SPEC,
+        requires: None,
+    },
+    TuneOption {
+        id: "prefill",
+        label: "Prompt path",
+        description: "Fast prompt reading (fused projections, streamed long prompts, tiled attention) or the reference path.",
+        tradeoff: "Both passed the quality gate; the reference path reads prompts more slowly.",
+        switch: "STRATA_Q4_PREFILL_REFERENCE=1 (reference); C3 is the engine default",
+        group: Group::Accuracy,
+        quality: Quality::Gated,
+        default: "c3",
+        choices: &Q4_PREFILL,
+        requires: None,
+    },
+];
+
+const DS_OPTIONS: &[TuneOption] = &[
+    TuneOption {
+        id: "context",
+        label: "Context length",
+        description: CTX_DESC,
+        tradeoff: CTX_TRADE,
+        switch: "--max-context N",
+        group: Group::Common,
+        quality: Quality::Exact,
+        default: "65536",
+        choices: &DS_CTX,
+        requires: None,
+    },
+    TuneOption {
+        id: "profile",
+        label: "Engine profile",
+        description: "Code and edits: wide prompt-lookup verify and the hybrid drafter. Chat: narrower verify and the chat expert map.",
+        tradeoff: "Pick the workload you run most. The output is identical in every profile.",
+        switch: "--ds-profile edit|chat|off (TALUS_DS_PROFILE)",
+        group: Group::Common,
+        quality: Quality::Exact,
+        default: "edit",
+        choices: &DS_PROFILE,
+        requires: None,
+    },
+    TuneOption {
+        id: "spec",
+        label: "Speculative decoding",
+        description: "Prompt lookup and the DSpark drafter (when its files are present) guess ahead; the model checks the guesses in one pass.",
+        tradeoff: "Off: answers come out much slower, edits most of all. Output is identical either way.",
+        switch: "TALUS_DS_SERVE_PLD=0 TALUS_DS_DSPARK=0 turn it off",
+        group: Group::Common,
+        quality: Quality::Exact,
+        default: ON,
+        choices: &DS_SPEC,
+        requires: None,
+    },
+    TuneOption {
+        id: "numerics",
+        label: "Rounding-level speed-ups",
+        description: "Prompt reading trims the last layers' unused rows (TALUS_DS_PF_TRIM 140).",
+        tradeoff: "Off is the exact reference prompt path, with slower prompt reading.",
+        switch: "TALUS_DS_PF_TRIM=0 TALUS_DS_PF_F16=0",
+        group: Group::Accuracy,
+        quality: Quality::Gated,
+        default: ON,
+        choices: &DS_NUM,
+        requires: None,
+    },
+];
+
 // ----------------------------------------------------------------------------------------------------- models
 
 pub static MODELS: &[ModelSpec] = &[
@@ -850,6 +1032,36 @@ pub static MODELS: &[ModelSpec] = &[
         reference_note: "Full attention everywhere and the earlier serving path: exact reference output, slower.",
         fast: &[("verify_gemm", ON)],
         fast_note: "Turns on batched verify: much faster edits, but it failed our quality gate (outputs change; edits lost doc comments).",
+    },
+    ModelSpec {
+        id: "deepseek-v4.1-flash",
+        name: "DeepSeek-V4.1-Flash",
+        engine: "ds41",
+        summary: "The largest mixture-of-experts model (1-bit experts streamed from disk). Needs an otherwise idle 128 GB machine.",
+        weights: "about 250 GB (incl. the 110 GB Engram table), + 13.5 GB for the optional DSpark drafter",
+        drafter: "prompt lookup + DSpark drafter (when its files are present)",
+        min_free_gib: 10,
+        license: "MIT",
+        options: DS_OPTIONS,
+        reference: &[("numerics", OFF)],
+        reference_note: "Turns off the prompt trim: the exact reference prompt path, slower prompts.",
+        fast: &[],
+        fast_note: "No quality-reducing opt-in is recommended for DeepSeek-V4.1-Flash. Fast is the same as Balanced.",
+    },
+    ModelSpec {
+        id: "qwen4-35b-a3b",
+        name: "Qwen4-35B-A3B",
+        engine: "qwen4exp",
+        summary: "Mixture-of-experts model (3B active) with 256K context; every expert stays in memory.",
+        weights: "about 35 GB",
+        drafter: "MTP head (built from the model file's own MTP layer)",
+        min_free_gib: 8,
+        license: "Apache-2.0",
+        options: Q4_OPTIONS,
+        reference: &[("prefill", "reference")],
+        reference_note: "The reference prompt path (without the C3 switches): slower prompts.",
+        fast: &[],
+        fast_note: "No quality-reducing opt-in is recommended for Qwen4-35B-A3B. Fast is the same as Balanced.",
     },
 ];
 

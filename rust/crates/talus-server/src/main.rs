@@ -72,6 +72,14 @@ fn main() {
         }
     };
 
+    let requested_slots = server.state.config.n_parallel;
+    let effective_slots = server.state.engine.total_slots();
+    if requested_slots != effective_slots {
+        eprintln!(
+            "[talus-server] warning: n_parallel requested {requested_slots} slots, but this engine serves {effective_slots}"
+        );
+    }
+
     talus_server::control::mark_good(&server.state.config);
     let addr = server.local_addr();
     println!("[talus] listening on http://{addr}");

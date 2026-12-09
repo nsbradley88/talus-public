@@ -633,6 +633,157 @@ pub fn write_done_line(out: &mut dyn Write, stats: &DoneStats) -> std::io::Resul
 // ============================================================================
 
 /// Backend interface for the Talus stdio engine protocol (`READY` / `GEN` / `STOP`).
+/// Talus 2.0 vision: largest pixel frame accepted after a `GENI ... @px` line (4096 rows x 32 x 32 x 3 = 12 MiB; the same
+/// cap as `talus_model::qwen4exp::vision::MAX_FRAME_BYTES` and talus-server's).
+pub const GENI_MAX_FRAME_BYTES: usize = 12 << 20;
+
+/// A `GENI <max_new> [key=value ...] img_keys=<hex>,... img_px=<w>x<h>,... @px <id,id,...>` request (the pixel form
+/// talus-server sends): the GEN part, the picture keys and sizes, and the raw RGB8 frame that followed the line.
+#[derive(Clone, Debug)]
+pub struct GeniCommand {
+    pub gen: GenCommand,
+    pub img_keys: Vec<u64>,
+    pub sizes: Vec<(u32, u32)>,
+    pub frame: Vec<u8>,
+}
+
+fn geni_sizes(line: &str) -> Option<(Vec<(u32, u32)>, usize)> {
+    if !line.starts_with("GENI ") || !line.split_whitespace().any(|t| t == "@px") {
+        return None;
+    }
+    let px = line
+        .split_whitespace()
+        .find_map(|t| t.strip_prefix("img_px="))?;
+    let mut sizes = Vec::new();
+    let mut bytes = 0usize;
+    for s in px.split(',') {
+        let (w, h) = s.split_once('x')?;
+        let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        bytes = bytes.checked_add((w as usize).checked_mul(h as usize)?.checked_mul(3)?)?;
+        sizes.push((w, h));
+    }
+    Some((sizes, bytes))
+}
+
+/// The byte length of the frame that follows `line` on the wire (a GENI line in the pixel form), else None.
+pub fn geni_frame_len(line: &str) -> Option<usize> {
+    geni_sizes(line.trim_end()).map(|(_, b)| b)
+}
+
+/// Parses a GENI line (pixel form) plus its frame. The GEN part follows `parse_gen_line`'s rules and ERR texts.
+pub fn parse_geni_line(line: &str, frame: Vec<u8>) -> Result<GeniCommand, String> {
+    let line = line.trim_end();
+    let Some((sizes, bytes)) = geni_sizes(line) else {
+        return Err("ERR expected: GENI <max_new> [key=value ...] img_keys=<hex,...> img_px=<w>x<h>,... @px <id,id,...>".into());
+    };
+    if bytes > GENI_MAX_FRAME_BYTES {
+        return Err(format!(
+            "ERR image frame of {bytes} bytes exceeds {GENI_MAX_FRAME_BYTES}"
+        ));
+    }
+    if frame.len() != bytes {
+        return Err(format!(
+            "ERR image frame has {} bytes, img_px needs {bytes}",
+            frame.len()
+        ));
+    }
+    let mut img_keys = Vec::new();
+    let mut rest = vec!["GEN"];
+    for t in line.split_whitespace().skip(1) {
+        if let Some(k) = t.strip_prefix("img_keys=") {
+            for h in k.split(',').filter(|h| !h.is_empty()) {
+                img_keys
+                    .push(u64::from_str_radix(h, 16).map_err(|_| "ERR bad img_keys".to_string())?);
+            }
+        } else if t.starts_with("img_px=") || t == "@px" {
+        } else {
+            rest.push(t);
+        }
+    }
+    if !img_keys.is_empty() && img_keys.len() != sizes.len() {
+        return Err("ERR img_keys and img_px list different numbers of images".into());
+    }
+    let gen = parse_gen_line(&rest.join(" "))?;
+    Ok(GeniCommand {
+        gen,
+        img_keys,
+        sizes,
+        frame,
+    })
+}
+
+/// Reads one protocol line and, for a GENI line in the pixel form, the frame right behind it (pushed to `frames`
+/// before the line is queued, so the consumer pops them in order). Returns Ok(false) at EOF.
+fn read_line_and_frame(
+    rdr: &mut impl BufRead,
+    line: &mut String,
+    frames: &Mutex<VecDeque<Vec<u8>>>,
+) -> std::io::Result<bool> {
+    line.clear();
+    if rdr.read_line(line)? == 0 {
+        return Ok(false);
+    }
+    if let Some(n) = geni_frame_len(line) {
+        // an oversized frame is still read off the wire (the stream stays in step) and refused by the parser
+        let mut buf = vec![0u8; n];
+        rdr.read_exact(&mut buf)?;
+        frames.lock().unwrap().push_back(buf);
+    }
+    Ok(true)
+}
+
+/// Validate and run a GENI line (Talus 2.0 vision). None when `line` is not GENI.
+fn dispatch_geni(
+    backend: &mut dyn EngineProtocolBackend,
+    line: &str,
+    frames: &Mutex<VecDeque<Vec<u8>>>,
+    ctx: i32,
+    n_vocab: i32,
+    stop: &CancelToken,
+    out: &mut dyn Write,
+) -> Option<std::io::Result<()>> {
+    if !line.starts_with("GENI ") {
+        return None;
+    }
+    let frame = if geni_frame_len(line).is_some() {
+        frames.lock().unwrap().pop_front().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let r = (|| -> std::io::Result<()> {
+        if !backend.supports_vision() {
+            writeln!(out, "ERR this engine does not take images")?;
+            return out.flush();
+        }
+        let cmd = match parse_geni_line(line, frame) {
+            Ok(c) => c,
+            Err(e) => {
+                writeln!(out, "{e}")?;
+                return out.flush();
+            }
+        };
+        if (cmd.gen.prompt_ids.len() as i64) + cmd.gen.max_new > (ctx as i64) {
+            writeln!(
+                out,
+                "ERR prompt ({} tokens) + max_new ({}) exceeds the context ({})",
+                cmd.gen.prompt_ids.len(),
+                cmd.gen.max_new,
+                ctx
+            )?;
+            return out.flush();
+        }
+        if cmd.gen.prompt_ids.iter().any(|&t| t < 0 || t >= n_vocab) {
+            writeln!(out, "ERR a token id is outside the vocabulary")?;
+            return out.flush();
+        }
+        backend.handle_geni(&cmd, stop, out)
+    })();
+    Some(r)
+}
+
 pub trait EngineProtocolBackend {
     /// Maximum context length in tokens (`E.ctx`).
     fn max_context(&self) -> i32;
@@ -656,6 +807,22 @@ pub trait EngineProtocolBackend {
     /// E2: implements `SCORE` (advertised as `INFO score=1`).
     fn supports_score(&self) -> bool {
         false
+    }
+
+    /// Talus 2.0 vision: takes `GENI ... @px` requests (pictures as resized RGB8 pixels).
+    fn supports_vision(&self) -> bool {
+        false
+    }
+
+    /// Talus 2.0 vision: runs a validated GENI request; the default refuses it.
+    fn handle_geni(
+        &mut self,
+        _cmd: &GeniCommand,
+        _stop: &CancelToken,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        writeln!(out, "ERR this engine does not take images")?;
+        out.flush()
     }
 
     /// E2: teacher-forced scoring of `cont` after `prompt` (validated: non-empty, in the vocabulary, within the
@@ -753,20 +920,15 @@ pub fn serve_stdio_with_io(
     let stop = CancelToken::new();
     let queue = RequestQueue::new(stop.clone());
     let queue_for_reader = queue.clone();
+    let frames = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::new()));
+    let frames_for_reader = frames.clone();
 
     std::thread::scope(|s| -> std::io::Result<i32> {
         s.spawn(move || {
             let mut rdr = reader;
             let mut line = String::new();
-            loop {
-                line.clear();
-                match rdr.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        queue_for_reader.push_line(&line);
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(true) = read_line_and_frame(&mut rdr, &mut line, &frames_for_reader) {
+                queue_for_reader.push_line(&line);
             }
             queue_for_reader.mark_eof();
         });
@@ -776,6 +938,11 @@ pub fn serve_stdio_with_io(
                 continue;
             }
             if let Some(r) = dispatch_score(backend, &line, ctx, n_vocab, &stop, out) {
+                queue.complete_request();
+                r?;
+                continue;
+            }
+            if let Some(r) = dispatch_geni(backend, &line, &frames, ctx, n_vocab, &stop, out) {
                 queue.complete_request();
                 r?;
                 continue;
@@ -837,20 +1004,15 @@ pub fn serve_stdio(backend: &mut dyn EngineProtocolBackend) -> i32 {
     let stop = CancelToken::new();
     let queue = RequestQueue::new(stop.clone());
     let queue_for_reader = queue.clone();
+    let frames = Arc::new(Mutex::new(VecDeque::<Vec<u8>>::new()));
+    let frames_for_reader = frames.clone();
 
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut rdr = stdin.lock();
         let mut line = String::new();
-        loop {
-            line.clear();
-            match rdr.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    queue_for_reader.push_line(&line);
-                }
-                Err(_) => break,
-            }
+        while let Ok(true) = read_line_and_frame(&mut rdr, &mut line, &frames_for_reader) {
+            queue_for_reader.push_line(&line);
         }
         queue_for_reader.mark_eof();
     });
@@ -860,6 +1022,13 @@ pub fn serve_stdio(backend: &mut dyn EngineProtocolBackend) -> i32 {
             continue;
         }
         if let Some(r) = dispatch_score(backend, &line, ctx, n_vocab, &stop, &mut stdout) {
+            queue.complete_request();
+            if r.is_err() {
+                return 1;
+            }
+            continue;
+        }
+        if let Some(r) = dispatch_geni(backend, &line, &frames, ctx, n_vocab, &stop, &mut stdout) {
             queue.complete_request();
             if r.is_err() {
                 return 1;
@@ -1210,6 +1379,44 @@ mod tests {
             parse_gen_line("GEN 10 temperature=0.5"),
             Err("ERR bad request: max_new or the ids".into())
         );
+    }
+
+    #[test]
+    fn geni_line_parse_and_frame_len() {
+        let line = "GENI 8 temperature=0 cache=1 img_keys=00ff,1a2b img_px=4x2,2x2 @px 1,2,3\n";
+        assert_eq!(geni_frame_len(line), Some(4 * 2 * 3 + 2 * 2 * 3));
+        let c = parse_geni_line(line, vec![7u8; 36]).unwrap();
+        assert_eq!(c.gen.max_new, 8);
+        assert_eq!(c.gen.prompt_ids, vec![1, 2, 3]);
+        assert!(c.gen.use_cache);
+        assert_eq!(c.img_keys, vec![0xff, 0x1a2b]);
+        assert_eq!(c.sizes, vec![(4, 2), (2, 2)]);
+        assert_eq!(c.frame.len(), 36);
+        // the frame must be exactly img_px's size; keys and sizes must agree; GEN lines carry no frame
+        assert!(parse_geni_line(line, vec![0u8; 35])
+            .unwrap_err()
+            .starts_with("ERR image frame has 35"));
+        assert!(
+            parse_geni_line("GENI 8 img_keys=01 img_px=2x2,2x2 @px 1,2", vec![0u8; 24]).is_err()
+        );
+        assert_eq!(geni_frame_len("GEN 8 1,2,3"), None);
+        assert_eq!(geni_frame_len("GENI 8 /tmp/x.sve 1,2,3"), None); // the SVE form has no frame
+        assert_eq!(geni_frame_len("GENI 8 img_px=0x2 @px 1"), None);
+    }
+
+    #[test]
+    fn geni_without_vision_is_refused_and_the_wire_stays_in_step() {
+        // a backend without vision answers ERR; the frame is consumed, so the GEN after it still runs
+        let mut backend = ScriptedProtocolBackend::new(1024, 248320).with_tokens(vec![50]);
+        let mut input = b"GENI 4 img_keys=01 img_px=2x2 @px 1,2,3\n".to_vec();
+        input.extend_from_slice(&[b'\n'; 12]); // frame bytes that look like empty lines must not leak
+        input.extend_from_slice(b"GEN 1 1,2\n");
+        let mut out = Vec::new();
+        serve_stdio_with_io(&mut backend, Cursor::new(input), &mut out).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("ERR this engine does not take images"), "{s}");
+        assert_eq!(s.matches("ERR").count(), 1, "{s}");
+        assert!(s.contains("DONE"), "{s}");
     }
 
     #[test]

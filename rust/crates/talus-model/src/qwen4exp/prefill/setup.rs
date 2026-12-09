@@ -21,17 +21,41 @@ use super::{c_atoi, c_atoll, env_first_is, env_str, write_err};
 use crate::qwen4exp::ffi::{load_sym_from, TkP2ExpertFmt, TkP2KvPools, TkP2Layout};
 
 // prefill.cpp's constants (strata::arch::qwen4exp caps); init checks the model against them
+#[cfg(not(feature = "qwen4_35b"))]
 const N: u64 = 2560;
+#[cfg(feature = "qwen4_35b")]
+const N: u64 = 2048;
 const HC: u64 = 4;
 const D: u64 = N * HC;
+#[cfg(not(feature = "qwen4_35b"))]
 const LR: u64 = 320;
+#[cfg(feature = "qwen4_35b")]
+const LR: u64 = 256;
+#[cfg(not(feature = "qwen4_35b"))]
 const K: u64 = 10;
+#[cfg(feature = "qwen4_35b")]
+const K: u64 = 8;
 const NE: i64 = 512;
+#[cfg(not(feature = "qwen4_35b"))]
 const C: u64 = 10240;
+#[cfg(feature = "qwen4_35b")]
+const C: u64 = 8192;
+#[cfg(not(feature = "qwen4_35b"))]
 const ZV: u64 = 6144;
+#[cfg(feature = "qwen4_35b")]
+const ZV: u64 = 4096;
+#[cfg(not(feature = "qwen4_35b"))]
 const HV: u64 = 48;
+#[cfg(feature = "qwen4_35b")]
+const HV: u64 = 32;
+#[cfg(not(feature = "qwen4_35b"))]
 const FF: u64 = 640;
+#[cfg(feature = "qwen4_35b")]
+const FF: u64 = 512;
+#[cfg(not(feature = "qwen4_35b"))]
 const QH: u64 = 24;
+#[cfg(feature = "qwen4_35b")]
+const QH: u64 = 16;
 const QKV: u64 = 2;
 const HD: u64 = 256;
 const IDXH: u64 = 4;
@@ -383,7 +407,7 @@ fn env() -> &'static Env {
     })
 }
 
-/// `TALUS_FN_HC_BF16` = "2" (FP16, the default since v0.1.7: #13, operator 11-08) / "1" (BF16) keeps the prompt
+/// `TALUS_FN_HC_BF16` = "2" (FP16, the default since v0.1.7, #13) / "1" (BF16) keeps the prompt
 /// path's 4-stream residual R in 16 bits, in the `xn` slot (unused by the fused path; T x 10240 x 2 bytes); "0" = FP32
 /// (the v0.1.6 numerics, kill switch). Unset or any other value = the default. prefill.cpp's `fn_hc16()` parses the
 /// same way (its own carve, the TALUS_FN_RUST=0 / r2-off arms).

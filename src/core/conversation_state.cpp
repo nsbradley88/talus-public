@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include <cstring>
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include <limits>
 
 namespace strata::core {
@@ -184,6 +187,68 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     return true;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+bool conversation_checkpoint_snapshot(CheckpointSnap& sn, const SessionState& ss, const ModelGeometry& g, size_t tokens,
+                                      void* stream, std::string& error) {
+    ConversationStateSizes z;
+    if (!checkpoint_targets(ss, g, tokens, z, error)) return false;
+    const size_t layers = owned_qsa(ss), ple = ss.ple_hist ? z.ple : 0;
+    const size_t bytes = z.gdn + ple + layers * (z.tail + z.dead + z.block_pos);
+    if (sn.copy_stream == nullptr) {
+        cudaStream_t cs = nullptr;
+        cudaEvent_t ev = nullptr;
+        if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) return fail(error, "checkpoint snapshot streams");
+        sn.copy_stream = cs;
+        sn.done = ev;
+    }
+    if (bytes > sn.cap) {
+        if (sn.dev) cudaFree(sn.dev);
+        if (sn.host) cudaFreeHost(sn.host);
+        sn.dev = nullptr; sn.host = nullptr; sn.cap = 0;
+        if (cudaMalloc(&sn.dev, bytes) != cudaSuccess || cudaHostAlloc(&sn.host, bytes, cudaHostAllocDefault) != cudaSuccess)
+            return fail(error, "checkpoint snapshot buffers");
+        sn.cap = bytes;
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    uint8_t* d = (uint8_t*) sn.dev;
+    auto put = [&](const void* src, size_t n) {
+        if (n && cudaMemcpyAsync(d, src, n, cudaMemcpyDeviceToDevice, s) != cudaSuccess) return false;
+        d += n;
+        return true;
+    };
+    bool ok = put(ss.gdn_state, z.gdn) && put(ss.ple_hist, ple);
+    for (size_t j = 0; ok && j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        ok = put(st.idx_tail, z.tail) && put(st.idx_dead, z.dead) && put(st.idx_block_pos, z.block_pos);
+    }
+    if (!ok || cudaStreamSynchronize(s) != cudaSuccess) return fail(error, "checkpoint snapshot device copy");
+    if (cudaMemcpyAsync(sn.host, sn.dev, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) sn.copy_stream) != cudaSuccess ||
+        cudaEventRecord((cudaEvent_t) sn.done, (cudaStream_t) sn.copy_stream) != cudaSuccess)
+        return fail(error, "checkpoint snapshot host copy");
+    sn.z = z; sn.layers = layers; sn.bytes = bytes; sn.pending = true;
+    return true;
+}
+
+bool conversation_checkpoint_from_snap(ConversationCheckpoint& c, CheckpointSnap& sn, std::string& error) {
+    if (!sn.pending) return fail(error, "no pending checkpoint snapshot");
+    sn.pending = false;
+    if (cudaEventSynchronize((cudaEvent_t) sn.done) != cudaSuccess) return fail(error, "checkpoint snapshot wait");
+    const ConversationStateSizes& z = sn.z;
+    const uint8_t* h = (const uint8_t*) sn.host;
+    const size_t ple = sn.bytes - z.gdn - sn.layers * (z.tail + z.dead + z.block_pos);
+    c.gdn.assign(h, h + z.gdn); h += z.gdn;
+    c.ple.assign(h, h + ple); h += ple;
+    c.tails.resize(sn.layers * z.tail); c.dead.resize(sn.layers * z.dead); c.block_pos.resize(sn.layers * z.block_pos);
+    for (size_t j = 0; j < sn.layers; ++j) {
+        std::memcpy(c.tails.data() + j * z.tail, h, z.tail); h += z.tail;
+        std::memcpy(c.dead.data() + j * z.dead, h, z.dead); h += z.dead;
+        std::memcpy(c.block_pos.data() + j * z.block_pos, h, z.block_pos); h += z.block_pos;
+    }
+    return true;
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionState& ss,
                                      const ModelGeometry& g, std::string& error) {
 #if defined(STRATA_GPU_METAL)
@@ -215,6 +280,56 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     return sync(error);
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+bool conversation_state_copy_d2d(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                                 const std::vector<int32_t>& ids, void* stream, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    ConversationCheckpoint ck;
+    ck.ids = ids;
+    return conversation_checkpoint_save(ck, from, g, error) &&
+           conversation_checkpoint_restore(ck, to, g, error);
+#else
+    ConversationStateSizes zf, zt;
+    if (!checkpoint_targets(from, g, ids.size(), zf, error) ||
+        !checkpoint_targets(to, g, ids.size(), zt, error))
+        return false;
+    const size_t layers = owned_qsa(from);
+    if (layers != owned_qsa(to) || zf.gdn != zt.gdn || zf.ple != zt.ple ||
+        zf.tail != zt.tail || zf.dead != zt.dead || zf.block_pos != zt.block_pos) {
+        return fail(error, "session d2d copy: incompatible session carve");
+    }
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    auto d2d = [&](void* dst, const void* src, size_t n) -> bool {
+        if (!n) return true;
+        if (!dst || !src) return fail(error, "session d2d copy: missing buffer");
+        const cudaError_t e = cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, s);
+        if (e != cudaSuccess) { error = std::string("session d2d copy: ") + cudaGetErrorString(e); return false; }
+        return true;
+    };
+    const size_t ple = (from.ple_hist && to.ple_hist) ? zf.ple : 0;
+    if (!d2d(to.gdn_state, from.gdn_state, zf.gdn) || !d2d(to.ple_hist, from.ple_hist, ple))
+        return false;
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& sf = owned(from, j);
+        const auto& st = owned(to, j);
+        if (!d2d(st.idx_tail, sf.idx_tail, zf.tail) ||
+            !d2d(st.idx_dead, sf.idx_dead, zf.dead) ||
+            !d2d(st.idx_block_pos, sf.idx_block_pos, zf.block_pos))
+            return false;
+        if (!ids.empty()) {
+            const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+            if (!d2d(st.idx_pooled + row * g.idx_key_dim, sf.idx_dead, zf.dead))
+                return false;
+        }
+    }
+    const size_t tokens = ids.size();
+    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    return true;
+#endif
+}
+
+#endif  // T21-U50
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
                                  const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
     bytes = 0;
@@ -316,6 +431,63 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
     sources = std::move(out);
     return true;
 }
+
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// Qwen4 (DFlash2 replaces the MTP drafter): the disk-session paths with an optional draft layer
+bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
+                                   const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
+                                   const QsaState* draft, std::string& error) {
+    if (!view_validate(view, ss, g, error) || !sync(error)) return false;
+    SavedConversation captured;
+    captured.geometry = geometry_key(g);
+    captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
+    captured.live.ids = view.ids; captured.live.imgs = view.images;
+    captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
+    if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    const int64_t upto = (int64_t) view.ids.size();
+    const size_t layers = owned_qsa(ss);
+    std::vector<SessionKvSource> out(layers + (draft ? 1 : 0));
+    for (size_t j = 0; j < layers; ++j)
+        if (!conversation_kv_source(out[j], owned(ss, j), g, upto, true, error)) return false;
+    if (draft && !conversation_kv_source(out.back(), *draft, g, upto, false, error)) return false;
+    meta = std::move(captured);
+    sources = std::move(out);
+    return true;
+}
+
+bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& ss, const ModelGeometry& g,
+                                      const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                      std::string& error) {
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (ss.max_cells < 0) return fail(error, "invalid session cells");
+    const uint64_t tokens = std::min<uint64_t>(max_tokens, (uint64_t) ss.max_cells);
+    const size_t layers = owned_qsa(ss);
+    if ((owned_qsa(ss) && !ss.qsa_states)) return fail(error, "invalid session running-state targets");
+    size_t tails = 0, dead = 0, block_pos = 0;
+    if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
+        !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
+    SessionReadLimits l = limits;   // keeps the caller's admit / progress / max_file_bytes
+    l.max_tokens = tokens;
+    l.max_checkpoints = max_checkpoints;
+    l.max_kv_layers = layers + (draft ? 1 : 0);
+    l.geometry = geometry_key(g);
+    l.layer_range = std::make_pair(ss.layer_lo, ss.layer_hi);
+    l.max_state_bytes = {z.gdn, ss.ple_hist ? z.ple : 0, tails, dead, block_pos};
+    l.max_kv_bytes.assign(layers + (draft ? 1 : 0), {});
+    for (size_t j = 0; j < layers; ++j) {
+        const auto& st = owned(ss, j);
+        const int64_t upto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(st.max_cells, 0));
+        if (!conversation_kv_part_sizes(st, g, upto, true, l.max_kv_bytes[j], error)) return false;
+    }
+    if (draft) {
+        const int64_t dupto = (int64_t) std::min<uint64_t>(tokens, (uint64_t) std::max<int64_t>(draft->max_cells, 0));
+        if (!conversation_kv_part_sizes(*draft, g, dupto, false, l.max_kv_bytes.back(), error)) return false;
+    }
+    limits = std::move(l);
+    return true;
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& ss, const ModelGeometry& g,
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,

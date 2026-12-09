@@ -451,6 +451,49 @@ template <> struct TpSplit<GGML_TYPE_IQ1_M> {
     }
 };
 
+/// ds-iq1s (talus#103): IQ1_S split loader, bit for bit MMQ's IQ1_S tile (ggml_cuda_mmq_load_tiles_iq1_s, read for
+/// method): the raw grid nibbles {0, 1, 2} per value and per 32-value block half2 {d1q, d1q delta} (the delta term is
+/// carried by the q8_1 DS4 block sums, mode 2's sx). Compact scales: cs[.., 0] = float(half d1q), [.., 1] = float(half
+/// d1q delta), as the kernel's __half22float2 of MMQ's x_dm. Thread mapping as the IQ1_M split (8 threads per row).
+template <> struct TpSplit<GGML_TYPE_IQ1_S> {
+    static constexpr ggml_type type = GGML_TYPE_IQ1_S;
+    static constexpr bool ok = true;
+    int qs[4], qh[4], d[4];
+    __device__ __forceinline__ void fetch(const char* x, int kbx0, int i_max, int stride, const char* x2 = nullptr) {
+        const int kqsx = threadIdx.x % 8;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = min(r * 32 + (int) threadIdx.y * 4 + (int) threadIdx.x / 8, i_max);
+            const block_iq1_s* bxi = x2 ? (const block_iq1_s*) (i >= 64 ? x2 : x) + kbx0 + (i & 63) * stride : (const block_iq1_s*) x + kbx0 + i * stride;
+            qs[r] = get_int_b2(bxi->qs, kqsx);
+            qh[r] = bxi->qh[kqsx];
+            d[r] = *(const uint16_t*) &bxi->d;
+        }
+    }
+    template <bool AS = false>
+    __device__ __forceinline__ void decode(int* x_tile, const int* tab, int i_max, float* cs) const {
+        (void) tab;
+        constexpr int ss = kTpSplitSS;
+        const int kqsx = threadIdx.x % 8;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = min(r * 32 + (int) threadIdx.y * 4 + (int) threadIdx.x / 8, i_max);
+            int* q = x_tile + i * ss + 8 * kqsx;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int grid = iq1s_grid_gpu[((qs[r] >> (8 * l)) & 0xff) | (((qh[r] >> (3 * l)) & 0x07) << 8)];
+                q[2 * l + 0] = (grid >> 0) & 0x0F0F0F0F;
+                q[2 * l + 1] = (grid >> 4) & 0x0F0F0F0F;
+            }
+            const float d1q = __half2float(__ushort_as_half((unsigned short) d[r])) * (((qh[r] >> 11) & 0x0E) + 1);
+            const float delta = -1.0f + IQ1S_DELTA - (qh[r] & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
+            const half2 v = make_half2(d1q, d1q * delta);
+            cs[TP_CS(i, kqsx, 2, 0)] = __low2float(v);
+            cs[TP_CS(i, kqsx, 2, 1)] = __high2float(v);
+        }
+    }
+};
+
 /// Q4_K split loader (the dense GLM / shared-expert projections). The next K step's raw blocks are fetched into
 /// registers during this step's WMMAs and decoded into the tile afterwards, as the IQ split decoders do (MMQ's Q4_K
 /// loader in k_moe5 is a synchronous load + barrier per K step). Bit for bit MMQ's tile (ggml_cuda_mmq_load_tiles_q4_K):

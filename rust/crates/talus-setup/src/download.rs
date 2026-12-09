@@ -625,8 +625,19 @@ mod tests {
     #[test]
     fn every_repository_in_the_manifest_is_pinned() {
         for m in crate::manifest::MODELS {
-            for f in m.files {
+            for f in m.files.iter() {
                 let r = f.revision();
+                if r == crate::manifest::UNPUBLISHED {
+                    // the one allowed placeholder: a repository the operator has not published yet; never fetched
+                    assert!(
+                        !m.selected_files(&crate::manifest::Choices::default())
+                            .iter()
+                            .any(|s| s.repo == f.repo),
+                        "{}",
+                        f.repo
+                    );
+                    continue;
+                }
                 assert!(
                     r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit()),
                     "{} has no pinned commit",
@@ -647,7 +658,7 @@ mod tests {
         let dir = crate::testutil::tempdir("ranged");
         let mut smallest: BTreeMap<&str, &FileSpec> = BTreeMap::new();
         for m in crate::manifest::MODELS {
-            for f in m.files {
+            for f in m.files.iter() {
                 let e = smallest.entry(f.repo).or_insert(f);
                 if f.size < e.size {
                     *e = f;

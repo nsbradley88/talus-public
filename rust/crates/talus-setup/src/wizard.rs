@@ -201,6 +201,12 @@ fn ask_choices(
         ui::warn(manifest::OPT_DRAFTER_NOTE);
         c.opt_drafter = p.confirm("Download it anyway?", c.opt_drafter || opt_in_drafters);
     }
+    if c.drafters && m.id == "qwen4-35b-a3b" {
+        c.q4_mtp = !p.confirm(
+            "Draft with DFlash2 (default; faster on code and edits, same speed for chat)? Greedy replies are identical with either drafter; seeded sampled replies can differ between them. No uses the MTP drafter.",
+            !c.q4_mtp,
+        );
+    }
     if m.has_role(Role::W4i) {
         if let Some(o) = spec.option("w4_prompt") {
             ui::say(&format!("{}: {}", o.label, o.description));
@@ -209,6 +215,12 @@ fn ask_choices(
         c.w4i = p.confirm(
             "Download the 4-bit prompt weights (2.2 GB; Talus uses them by default, about 6-7% faster prompts)?",
             c.w4i,
+        );
+    }
+    if m.has_role(Role::Vision) {
+        c.vision = p.confirm(
+            "Image input (vision projector, 0.9 GB; pictures in Chat Completions, Messages and Responses)?",
+            c.vision,
         );
     }
     if m.has_role(Role::W4iFast) {
@@ -765,6 +777,12 @@ fn run_inner(a: Args) -> Result<(), String> {
         } else if chosen.iter().any(|m| m.has_role(Role::W4i)) {
             ui::note("Qwen3.8-27B's 4-bit prompt weights are off for this install: `talus setup --advanced` offers them.");
         }
+        if picks
+            .iter()
+            .any(|(m, c)| m.has_role(Role::Vision) && c.vision)
+        {
+            ui::say("The vision projector (about 0.9 GB per model, image input) is included: `talus setup --advanced` can leave it out.");
+        }
         if chosen.iter().any(|m| m.has_role(Role::DrafterOptIn)) && !a.opt_in_drafters {
             ui::note("Laguna-S-2.1 drafts with prompt lookup. Its DFlash drafter is an opt-in (license unclear): \
                       `talus setup --advanced` explains, `--opt-in-drafters` takes it.");
@@ -869,6 +887,9 @@ fn run_inner(a: Args) -> Result<(), String> {
         }
         if m.prep == Prep::FlashNextPack && !a.no_download {
             crate::prepare::prepare_flash_next(&x, &paths, &st, m, c)?;
+        }
+        if m.prep == Prep::Qwen4Pack && !a.no_download {
+            crate::prepare::prepare_qwen4(&x, &paths, &st, m, c)?;
         }
         st.models.insert(m.id.to_string(), *c);
         if st.default_model.is_none() {

@@ -22,14 +22,17 @@
     clippy::unnecessary_cast
 )]
 
+pub mod ds41;
 pub mod glm;
 pub mod laguna;
 pub mod mimo;
 pub mod pf_plans;
 pub mod qwen35;
 pub mod qwen4exp;
+pub mod readahead;
 pub mod rowpad;
 pub mod tail_prune;
+pub mod xsgpu;
 
 pub use laguna::{
     Drafter as LagunaDrafter, Engine as LagunaEngine, LagunaCatalog, LagunaModel,

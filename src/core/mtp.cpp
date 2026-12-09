@@ -13,6 +13,10 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/kernels/iq_kernels.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -283,6 +287,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         dense_ = shared->dense_;
         experts_ = shared->experts_;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        native_experts_ = shared->native_experts_;
+        nat_gu_type_ = shared->nat_gu_type_; nat_d_type_ = shared->nat_d_type_; nat_blob_ = shared->nat_blob_;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
@@ -319,12 +328,44 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
     // ---- the 512 routed experts, one blob each
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // STRATA_MTP_EXPERTS=native: the GGUF-format blobs of <rt>/experts.native.{txt,bin} (tools/mtp_native_experts.py)
+    static const bool want_native = [] {
+        const char* v = std::getenv("STRATA_MTP_EXPERTS");
+        return v != nullptr && std::strcmp(v, "native") == 0;
+    }();
+    if (shared == nullptr && want_native) {
+        std::ifstream nt(rt_dir + "/experts.native.txt");
+        long long gu = -1, dt = -1, ne = 0, nf = 0, nx = 0, nb = 0;
+        if (!(nt >> gu >> dt >> ne >> nf >> nx >> nb)) { err = "mtp: STRATA_MTP_EXPERTS=native needs " + rt_dir + "/experts.native.txt (tools/mtp_native_experts.py)"; return false; }
+        const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout((int) gu, (int) dt, g.n_embd, g.n_ff);
+        if (ne != g.n_embd || nf != g.n_ff || nx != g.n_expert || (uint64_t) nb != (uint64_t) L.bytes ||
+            !strata::kernels::native_expert_supported((int) gu, (int) dt, g.n_embd, g.n_ff)) {
+            err = "mtp: experts.native.txt does not match the model or has no native kernel (" + std::to_string(gu) + "/" +
+                  std::to_string(dt) + ", blob " + std::to_string(nb) + " vs " + std::to_string((unsigned long long) L.bytes) + ")";
+            return false;
+        }
+        native_experts_ = true; nat_gu_type_ = (int) gu; nat_d_type_ = (int) dt; nat_blob_ = (uint64_t) nb;
+        std::fprintf(stderr, "mtp: native drafter experts (types %lld/%lld, %llu B each) from %s/experts.native.bin\n", gu, dt,
+                     (unsigned long long) nb, rt_dir.c_str());
+    }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     if (shared == nullptr) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const uint64_t bytes = (uint64_t) g.n_expert * (native_experts_ ? nat_blob_ : (uint64_t) strata::kernels::cpu::BLOB);
+#else
         const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        FILE* f = std::fopen((rt_dir + (native_experts_ ? "/experts.native.bin" : "/experts.bin")).c_str(), "rb");
+        if (f == nullptr) { err = native_experts_ ? "mtp: cannot open experts.native.bin" : "mtp: cannot open experts.bin"; return false; }
+#else
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
@@ -336,7 +377,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         std::vector<uint8_t> chunk(64u << 20);
         for (uint64_t off = 0; off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated (expected " + std::to_string(bytes) + " B = " + std::to_string(g.n_expert) + " x " + std::to_string((unsigned long long) strata::kernels::cpu::BLOB) + ")"; return false; }
+#else
             if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
             off += n;
         }
@@ -422,6 +467,15 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         grp_counts_ = b.take<int32_t>(4);
         hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
         hit_scratch_ = b.take<uint8_t>(strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (native_experts_) {
+            nat_xq_ = b.take<uint8_t>(T * (N / 32) * 36);
+            nat_scratch_ = b.take<uint8_t>(strata::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff));
+        }
+        qcnt_ = b.take<unsigned>(N / 32);   // zeroed with the arena; each read resets the counters it uses
+        hq8_ = b.take<uint8_t>(T * HC * (N / 32) * 36);   // T * HC columns may exceed native_q8_1_bytes' 32
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(T + 4);
@@ -430,6 +484,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         top_scratch_ = b.take<uint8_t>(strata::kernels::row_top_prob_scratch_bytes((int) T));
         dummy_inj_ = b.take<float>(HC);
     };
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    qfuse_ = [] { const char* v = std::getenv("STRATA_MTP_QFUSE"); return v != nullptr && v[0] == '1'; }();
+#endif
     Bump count;
     carve(count);
     if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
@@ -899,22 +956,47 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             embedding_gather_dev(codes, scales, offsets, tok_, T, we->ne0, we->code_bits, we->code_bias, we->group_elems,
                                  (uint64_t) (we->ne0 / (8 / we->code_bits)), (uint64_t) (we->ne0 / we->group_elems), emb_, cs);
         }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (qfuse_) {   // STRATA_MTP_QFUSE: the norm writes xq_ too (the bytes of the quantize below)
+            native_qsa_rms_norm_weighted_q8_1(emb_, f32("pre_fc_norm_embedding.weight"), en_, xq_, (int) N, T, EPS, cs);
+        } else {
+            native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+            native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+        }
+#else
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
+#endif
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
         g_mp.stamp(1, cs);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        bool hq = false;   // STRATA_MTP_QFUSE: the norm wrote every chunk's q8_1 image into hq8_
+        if (qfuse_ && !hnorm_stream_) {
+            native_qsa_rms_norm_weighted_q8_1(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, hq8_, (int) (HC * N), T, EPS, cs);
+            hq = true;
+        } else
+#endif
         if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
         for (int c0 = 0; c0 < T * HC; c0 += 8) {
             const int nc = (int) std::min<int64_t>(8, T * HC - c0);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (!hq) native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
+            native_mmvq(wt_fc_hidden, wp_fc_hidden, hq ? hq8_ + (size_t) c0 * (N / 32) * 36 : xq_, h2_ + (size_t) c0 * N, (int) N,
+                        (int) N, nc, cs);
+#else
             native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
+#endif
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
         g_mp.stamp(2, cs);
         // ---- the attention hyper-connection
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        bool aq = false;
+#endif
         {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -925,12 +1007,23 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (qfuse_) { fa[t].q8_mixed = xq_ + (size_t) t * (N / 32) * 36; fa[t].q8_cnt = qcnt_; }
+#endif
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            aq = fused_gr_read_multi_wide(fa, T, xn_, HC * N, cs);   // a copy window's catch-up of up to 16 rows
+#else
             fused_gr_read_multi_wide(fa, T, xn_, HC * N, cs);   // a copy window's catch-up of up to 16 rows
+#endif
         }
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (!aq) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);   // aq: STRATA_MTP_QFUSE, the read wrote it
+#else
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
+#endif
         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
         // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
@@ -1029,11 +1122,23 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (qfuse_) {
+            native_qsa_gate_apply_q8_1(attn_, qfull_, attn32_, xq_, (int) (T * NH), (int) HD, cs);
+        } else {
+            native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+            native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+        }
+#else
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
+#endif
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
         g_mp.stamp(7, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        bool mq = false;
+#endif
         {
             FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1045,8 +1150,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (qfuse_ && native_experts_) { fa[t].q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36; fa[t].q8_cnt = qcnt_; }
+#endif
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            mq = fused_gr_read_multi(fa, T, xn_, cs);   // mq: STRATA_MTP_QFUSE, nat_xq_ holds mixed's q8_1
+#else
             fused_gr_read_multi(fa, T, xn_, cs);
+#endif
         }
         g_mp.stamp(8, cs);
         // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
@@ -1119,11 +1231,27 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (native_experts_) {   // STRATA_MTP_EXPERTS=native: the GGUF-format experts through the verify path's kernel
+            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) nat_blob_, grp_ptr_, grp_start_,
+                               grp_counts_, hit_dst_, hit_slot_, cs);
+            if (!mq) strata::kernels::quantize_q8_1_rows(mixed_, (int64_t) T, (int64_t) N, nat_xq_, cs);
+            const strata::kernels::NativeExpertLayout NL =
+                strata::kernels::native_expert_layout(nat_gu_type_, nat_d_type_, g.n_embd, g.n_ff);
+            strata::kernels::native_expert_grouped(NL, grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
+                                                   (int64_t) T * K, (int64_t) T * K, nat_xq_, nat_scratch_, parts_, cs);
+        } else {
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) strata::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
         quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) T * N, cs);
         moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) T * K, (int64_t) T * K, hit_xq_,
                        hit_xs_, hit_scratch_, parts_, cs);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         g_mp.stamp(10, cs);
         if (branch_on) {
             if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
@@ -1195,9 +1323,15 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             if (m_q_ != nullptr)   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
+                                  cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
+                                  spec_gate_mode(), spec_draft_temp_scale(), cs);   // 2 under STRATA_SPEC_CUM: T=1 top
+#else
                 spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
                                   spec_gate_pick(), spec_draft_temp_scale(), cs);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             else
                 coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
@@ -1295,8 +1429,17 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string& err) {
     ok = record_front(T, 0, cs_, err);
     if (ok) {
         if (T > 1) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (qfuse_) {   // xq_ holds the T rows' q8_1 of mixed_ (record_front's k/v input): row a's moves with it
+                copy_row_to_first_q8(row_, R_, HCN, inj_, g_->hc, mixed_, N, xq_, (N / 32) * 36, cs_);
+            } else {
+                copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
+                native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+            }
+#else
             copy_row_to_first(row_, R_, HCN, inj_, g_->hc, mixed_, N, cs_);
             native_quantize_q8_1(mixed_, xq_, (int) N, 1, cs_);
+#endif
         }
         coupled_rec_ = coupled;
         coupled_j_ = 0;
@@ -1372,8 +1515,54 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 Qwen4expP4MtpOps g_qwen4exp_p4_mtp_ops;
 // ---- qwen4exp-p4 end
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// STRATA_MTP_HDUMP=<file> (diagnostic, drafter track ): every prefill call's drafter input appended as
+///   int32 magic 0x3144484d ('MHD1'), int32 hcn, int64 n, int64 cell0, int32 next_tokens[n], bf16 R[n][hcn] (round to nearest even)
+/// and every decode round (draft()): magic 0x3244484d ('MHD2'), hcn, n = T, cell0 = p, int32 a, tokens[T], bf16 R[T][hcn]
+/// = the trunk's hyper-connection rows the drafter reads for cells cell0.. and the token that follows each.  Self-distill
+/// training data for the MTP block (teacher forcing on target-generated text sent as a prompt).
+#if !defined(STRATA_GPU_METAL)
+static void mtp_hdump(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, int64_t hcn,
+                      int32_t magic = 0x3144484d, int32_t a = -1, cudaStream_t cs = nullptr) {
+    static FILE* f = [] () -> FILE* {
+        const char* e = std::getenv("STRATA_MTP_HDUMP");
+        if (e == nullptr || *e == 0) return nullptr;
+        FILE* fp = std::fopen(e, "ab");
+        if (fp == nullptr) std::fprintf(stderr, "STRATA_MTP_HDUMP: cannot open %s\n", e);
+        else std::fprintf(stderr, "STRATA_MTP_HDUMP: writing %s\n", e);
+        return fp;
+    }();
+    if (f == nullptr || n <= 0 || R_rows == nullptr) return;
+    if (cs != nullptr) cudaStreamSynchronize(cs);
+    cudaDeviceSynchronize();
+    std::vector<float> r((size_t) (n * hcn));
+    cudaMemcpy(r.data(), R_rows, r.size() * sizeof(float), cudaMemcpyDefault);
+    std::vector<uint16_t> b(r.size());
+    for (size_t i = 0; i < r.size(); ++i) {
+        uint32_t u; std::memcpy(&u, &r[i], 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        b[i] = (uint16_t) (u >> 16);
+    }
+    const int32_t h[2] = {magic, (int32_t) hcn};
+    const int64_t nc[2] = {n, cell0};
+    std::fwrite(h, 4, 2, f); std::fwrite(nc, 8, 2, f);
+    if (magic == 0x3244484d) std::fwrite(&a, 4, 1, f);   // 'MHD2' (a decode round): + int32 a = the accepted row drafted from
+    std::fwrite(next_tokens, 4, (size_t) n, f);
+    std::fwrite(b.data(), 2, b.size(), f);
+    std::fflush(f);
+}
+#endif
+
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#if !defined(STRATA_GPU_METAL)
+    if (std::getenv("STRATA_MTP_HDUMP") != nullptr && g_ != nullptr) mtp_hdump(R_rows, next_tokens, n, cell0, (int64_t) g_->hc * g_->n_embd);
+#endif
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #if defined(STRATA_GPU_METAL)
     (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
     return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
@@ -1586,6 +1775,31 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // The spin-waits below leave as soon as the stream reports done (cudaStreamQuery != NotReady).  The draft's mapped
+    // slot can still read -1 there (the write not yet visible to the host), and a -1 there silently shortened the window:
+    // which drafts a window carried was then run-dependent (seeded sampled requests were not reproducible at
+    // min_p 0).  settle_out syncs the stream and reads the slot again in that case.
+    auto settle_out = [&](int j) {
+        if (((volatile int32_t*) h_out_)[j] >= 0) return;
+        cudaStreamSynchronize(cs_);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        static std::atomic<long long> late{0};
+        const long long n_late = ++late;
+        if (((volatile int32_t*) h_out_)[j] < 0) {
+            static std::atomic<long long> lost{0};
+            const long long n_lost = ++lost;
+            if ((n_lost & (n_lost - 1)) == 0) std::fprintf(stderr, "mtp draft: step %d output still unset after sync (%lld times)\n", j, n_lost);
+        } else if ((n_late & (n_late - 1)) == 0) {
+            std::fprintf(stderr, "mtp draft: step %d output landed after the stream reported done (%lld times)\n", j, n_late);
+        }
+    };
+#if !defined(STRATA_GPU_METAL)
+    if (std::getenv("STRATA_MTP_HDUMP") != nullptr)   // diagnostic: the round's input rows (cells p .. p+T-1) and tokens
+        mtp_hdump(window_R_, tokens, T, p, (int64_t) g_->hc * g_->n_embd, 0x3244484d, a, cs_);
+#endif
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
     SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
     const bool do_ple = pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr;
@@ -1626,6 +1840,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 #endif
                 if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            settle_out(j);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
@@ -1662,13 +1880,34 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 #endif
                 if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
             }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            settle_out(j);
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         };
         tl = Clock::now();
         wait_step(0);
         if (dt) g_dt.wait0_ms += hms(tl);
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        // STRATA_SPEC_CUM (sampled requests): pj becomes the step test's operand (the running product C_j against S,
+        // the step threshold, scaled onto min_p) and probs[] the window gate's (1 kept / kSpecCumDrop dropped)
+        const SpecCum& cum = spec_cum();
+        const bool cum_on = cum.on && prob() && min_p > 0.0f;
+        float cprod = 1.0f;
+        bool rows_on = true;
+        auto cum_gate = [&](float c, int j) {
+            cprod *= c;
+            rows_on = rows_on && cprod >= cum.row;
+            if (probs) probs[j] = rows_on ? 1.0f : kSpecCumDrop;
+            return cprod >= cum.step ? min_p : 0.0f;   // >= min_p exactly when C_j >= S
+        };
+        if (cum_on) pj = cum_gate(pj, 0);
+        else if (probs) probs[0] = pj;
+#else
         if (probs) probs[0] = pj;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         n = 1;
         for (int j = 1; j < max_steps && pj >= min_p; ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
@@ -1686,7 +1925,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (dt) g_dt.waitj_ms += hms(tl);
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            if (cum_on) pj = cum_gate(pj, j);
+            else if (probs) probs[j] = pj;
+#else
             if (probs) probs[j] = pj;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
             ++n;
         }
         prefetch_ple(drafts[n - 1]);

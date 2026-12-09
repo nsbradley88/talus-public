@@ -82,4 +82,104 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch) {
     return set;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+std::vector<std::string> apply_qwen4_prefill_defaults(const char* gcn_arch) {
+    std::vector<std::string> set;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return set;
+    // Qwen4 numerics: the quality gates were measured with these on, on both prompt paths (C3 and the reference path),
+    // so they are on whatever the prompt path; =0 keeps the other arithmetic.
+    //   STRATA_PLE_BATCH_EXACT: the batched PLE key / value projections with the per-token path's arithmetic
+    //                           (else GEMMs over FP16/BF16-rounded rows)
+    //   STRATA_HC_Q8:           the hyper-connection projections' Q8_0 bytes for the verify read (else the bf16 read)
+    //   STRATA_PF_W16_Q4 + STRATA_PF_W16_MG (q4-prefill B1, Talus 2.0): the routed experts' gate / up / down on the fp16
+    //                           kernels with the magic-number decode (else the int8 kernels)
+    //   STRATA_Q4_GDN_AB (q4-prefill T21-L1m #5, Talus 2.0): the GDN alpha / beta projections in one narrow WMMA kernel
+    //                           (else the two hipBLASLt products)
+    //   STRATA_Q4_IDX_WMMA (merge12 P3a): the indexer's k / q projections on the narrow WMMA kernel (else hipBLASLt)
+    //   (STRATA_Q4_KV_WMMA / P3b stays opt-in/off in merge12b: merge12 failed ids-ho200 ref R2 with it on,
+    //    and the held-out panel run passed GATE v2.1 at 91.00% / LB -3.00 with P1+P3a and P3b=0.)
+    static const std::pair<const char*, const char*> numerics[] = {
+        {"STRATA_PLE_BATCH_EXACT", "1"}, {"STRATA_HC_Q8", "1"},
+        {"STRATA_PF_W16_Q4", "1"}, {"STRATA_PF_W16_MG", "1"}, {"STRATA_Q4_GDN_AB", "1"},
+        {"STRATA_Q4_IDX_WMMA", "1"}};
+    std::vector<std::string> nset;
+    for (const auto& kv : numerics) {
+        if (std::getenv(kv.first) != nullptr) continue;   // the user's setting wins
+#if defined(_WIN32)
+        _putenv_s(kv.first, kv.second);
+#else
+        setenv(kv.first, kv.second, 0);
+#endif
+        nset.push_back(kv.first);
+        set.push_back(kv.first);
+    }
+    if (!nset.empty()) {
+        std::fprintf(stderr, "talus: Qwen4 numerics on by default (%zu switches, as gated; =0 turns one off; a switch you set "
+                             "is kept):", nset.size());
+        for (const auto& n : nset) std::fprintf(stderr, " %s", n.c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+    // q4-prefill exact prompt-path switches (Talus 2.0; the same bits as with them off, both prompt paths: h2id / h2ck /
+    // h2sq): the first chunk's PLE rows over 4 direct readers, cache first (L1b (c)); the session's K/V cleared only where the
+    // requests since the last clear can have written (HWM zero); the prompt-end checkpoint's copy to host off the first
+    // token's path (async checkpoint); merge12 P1: the prompt rows whose QSA selection is the identity on the dense
+    // attention kernel with the gate in its epilogue, their indexer scores / top-k skipped (h2p1)
+    static const std::pair<const char*, const char*> exact[] = {
+        {"STRATA_Q4_PLE_READERS", "4"}, {"STRATA_Q4_KV_HWM", "1"}, {"STRATA_Q4_CKPT_ASYNC", "1"},
+        {"STRATA_Q4P_DENSE_ATTN", "1"}};
+    std::vector<std::string> eset;
+    for (const auto& kv : exact) {
+        if (std::getenv(kv.first) != nullptr) continue;   // the user's setting wins
+#if defined(_WIN32)
+        _putenv_s(kv.first, kv.second);
+#else
+        setenv(kv.first, kv.second, 0);
+#endif
+        eset.push_back(kv.first);
+        set.push_back(kv.first);
+    }
+    if (!eset.empty()) {
+        std::fprintf(stderr, "talus: Qwen4 exact prompt switches on by default (%zu switches; the same bits; =0 turns one off; "
+                             "a switch you set is kept):", eset.size());
+        for (const auto& n : eset) std::fprintf(stderr, " %s", n.c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+    const char* ref = std::getenv("STRATA_Q4_PREFILL_REFERENCE");
+    if (ref != nullptr && ref[0] == '1') {
+        std::fprintf(stderr, "talus: Qwen4 prompt path: the reference path (STRATA_Q4_PREFILL_REFERENCE=1)\n");
+        return set;
+    }
+    // q4-prefill C3: the K-quant experts on the fused WMMA kernels for every chunk of 128+ tokens, the dequantized
+    // projections on the WMMA GEMM, the hyper-connection read's down / up on their WMMA kernels, the QSA prompt attention
+    // over 4-query tiles on FP16 K/V and the block scorer on matrix cores (waves/qwen4/prefill/NOTES.md)
+    static const std::pair<const char*, const char*> c3[] = {
+        {"STRATA_PF_FUSED", "1"}, {"STRATA_PF_FUSED_KQ", "1"}, {"STRATA_PREFILL_STREAM_MIN", "128"}, {"STRATA_PF_GEMM", "1"},
+        {"STRATA_PF_HCDOWN", "1"}, {"STRATA_HC_UPMIX", "1"}, {"STRATA_Q4P_TILE_ATTN", "1"}, {"STRATA_SELECT_WMMA", "1"},
+    };
+    std::vector<std::string> c3set;   // the C3 banner names only the C3 switches (the numerics have their own line)
+    for (const auto& kv : c3) {
+        if (std::getenv(kv.first) != nullptr) continue;   // the user's setting wins
+#if defined(_WIN32)
+        _putenv_s(kv.first, kv.second);
+#else
+        setenv(kv.first, kv.second, 0);
+#endif
+        set.push_back(kv.first);
+        c3set.push_back(kv.first);
+    }
+    if (!c3set.empty()) {
+        std::fprintf(stderr, "talus: Qwen4 prompt path C3 on by default (%zu switches; STRATA_Q4_PREFILL_REFERENCE=1 for the "
+                             "reference path; a switch you set is kept):", c3set.size());
+        for (const auto& n : c3set) std::fprintf(stderr, " %s", n.c_str() + 7);
+        std::fprintf(stderr, "\n");
+    }
+#else
+    (void) gcn_arch;
+#endif
+    return set;
+}
+
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 }  // namespace strata::core

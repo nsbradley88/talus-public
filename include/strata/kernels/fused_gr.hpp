@@ -45,6 +45,15 @@ struct FusedGrArgs {
     /// bytes native_quantize_q8_1 would write); q8_cnt = n_embd / 32 zeroed counters owned by the caller (token 0's)
     uint8_t* q8_mixed = nullptr;
     unsigned* q8_cnt = nullptr;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-vfuse STRATA_HC_TOUCH (token 0's args; null = off): a byte range the Q8 down kernel / the Q8 up kernel reads
+    /// into the cache while it runs (loads only, every value unchanged) - the up matrix from down (B), the next weights
+    /// (the router) from up (C)
+    const void* touch_down = nullptr;
+    int64_t touch_down_bytes = 0;
+    const void* touch_up = nullptr;
+    int64_t touch_up_bytes = 0;
+#endif
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);

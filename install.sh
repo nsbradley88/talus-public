@@ -222,7 +222,6 @@ done
 # when this machine has no tarball. Decided before step 2: a prebuilt install needs no build tools.
 default_install() {
   [ -z "$PREBUILT" ] && [ "$BUILD_ONLY" = 0 ] || return 0
-  have curl || die "this installer needs curl to find the latest release: install curl and run it again."
   here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
   chosen=""
   if [ "$FROM_SOURCE" = 1 ]; then chosen="you asked for it"
@@ -232,6 +231,8 @@ default_install() {
   elif [ -d "$DATA/src/.git" ] && [ ! -f "$DATA/MANIFEST.json" ]; then chosen="this install was built from source"
   fi
   if [ -n "$chosen" ]; then ok "Install" "from source ($chosen)"; return 0; fi
+  # only the release lookup below needs curl: a source install must not stop here on a machine without it
+  have curl || die "this installer needs curl to find the latest release: install curl and run it again."
   if [ "$ARCH" != x86_64 ]; then compile_instead "there are no prebuilt programs for $ARCH"; return 0; fi
   tag=""
   if [ -n "${TALUS_REPO:-}" ]; then
@@ -483,6 +484,24 @@ build_rust() {
   run mkdir -p "$BIN"
   for f in "$@"; do run install -m 0755 "$SRC/rust/target/release/$f" "$BIN/$f"; done
 }
+# 2.0: the Qwen4-35B-A3B geometry (the qwen4exp data plane is compiled for one model shape per build): a source tree
+# with the switch also builds a second kernel library + talus-cli into $BIN/qwen4 (a release tarball brings them).
+# TALUS_QWEN4_GEOMETRY=0 skips it (shorter build; Qwen4-35B-A3B then cannot run, talus doctor says so).
+build_qwen4() {
+  if ! grep -q 'STRATA_GEOMETRY' "$SRC/CMakeLists.txt" 2>/dev/null || [ "${TALUS_QWEN4_GEOMETRY:-1}" = 0 ]; then
+    run rm -rf "$BIN/qwen4"; return 0
+  fi
+  say "Compiling the Qwen4-35B-A3B kernel library and talus-cli (second geometry; TALUS_QWEN4_GEOMETRY=0 skips) ..."
+  note "log: $DATA/logs/build-kernels-qwen4.log, $DATA/logs/build-rust-qwen4.log"
+  logged build-kernels-qwen4 env ROCM_SDK="$ROCM_ROOT" BUILD="$SRC/build-qwen4" TARGETS=talus_kernels JOBS="$JOBS" \
+    CMAKE_EXTRA="-DSTRATA_GEOMETRY=qwen4_35b" bash "$SRC/build.sh"
+  logged build-rust-qwen4 sh -c "cd '$SRC/rust' && CARGO_TARGET_DIR='$SRC/rust/target-qwen4' cargo build --release --locked -j $JOBS -p talus-cli --features qwen4_35b"
+  run mkdir -p "$BIN/qwen4/hip"
+  run install -m 0755 "$SRC/rust/target-qwen4/release/talus-cli" "$BIN/qwen4/talus-cli"
+  run install -m 0755 "$SRC/build-qwen4/libtalus_kernels.so" "$BIN/qwen4/libtalus_kernels.so"
+  run sh -c "install -m 0644 '$SRC'/tools/hip/*-hipblaslt-*.txt '$BIN/qwen4/hip/'"
+  took
+}
 # a prebuilt release (PREBUILT, set before step 2)
 if [ -n "$PREBUILT" ]; then
   say "Prebuilt release: $PREBUILT"
@@ -536,6 +555,7 @@ if [ -z "$PREBUILT" ]; then
   build_kernels
   build_rust talus-cli talus-server talus-tui talus-setup
   run install -m 0755 "$SRC/build/libtalus_kernels.so" "$BIN/libtalus_kernels.so"
+  build_qwen4
   run rm -f "$DATA/MANIFEST.json"   # these programs did not come from a release tarball any more
 fi
 # the hipBLASLt prefill tuning tables next to the kernel library ($BIN/hip, where it finds them without

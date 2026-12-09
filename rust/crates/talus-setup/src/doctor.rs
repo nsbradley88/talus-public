@@ -112,7 +112,10 @@ fn apply(
         Fix::Prepare { model } => {
             let m = manifest::get(model).ok_or("unknown model")?;
             let c = st.models.get(model).copied().unwrap_or_default();
-            crate::prepare::prepare_flash_next(x, paths, st, m, &c)
+            match m.prep {
+                manifest::Prep::Qwen4Pack => crate::prepare::prepare_qwen4(x, paths, st, m, &c),
+                _ => crate::prepare::prepare_flash_next(x, paths, st, m, &c),
+            }
         }
         Fix::RegenerateConfig { .. } => wizard::write_configs(x, paths, st, &stamp),
         Fix::InstallService => wizard::install_service(x, paths),

@@ -4,6 +4,8 @@
 # Qwen3.8-Flash-Next run config: --expert-profile, --mtp-draft-vocab
 data/expert-profile.bin
 data/draft_vocab_en.bin
+# Qwen4-35B-A3B run config: --mtp-draft-vocab (our draft vocabulary, built by mtp/vbuild.py; sha256 0efa11a6...)
+data/dv-encode-51068.bin
 # Flash-Next preparation (talus setup / prepare.rs): the draft layer's token subset and the pack / MTP tools with
 # everything they import or run
 data/draft_vocab.bin
@@ -14,3 +16,9 @@ tools/_paths.py
 tools/mtp_fetch.py
 tools/mtp_pack.py
 tools/mtp_rt.py
+# Qwen4-35B-A3B run config (--expert-profile) and preparation (talus setup / prepare.rs prepare_qwen4: the MTP runtime
+# from the GGUF's own MTP block, then the native drafter experts); both tools import only files listed above.
+# The tree that ships Qwen4 is the merged one (operator 2026-12-05 20:07Z), which carries these files.
+data/expert-profile-qwen4-35b.bin
+tools/mtp_rt_gguf.py
+tools/mtp_native_experts.py

@@ -11,10 +11,10 @@ machine; a figure from one is not comparable with a figure from the other.
 
 | Item | Laptop | Desktop |
 |---|---|---|
-| Machine | HP ZBook Ultra G1a | GMKtec EVO-X2 |
+| Machine | HP ZBook Ultra G1a | Framework Desktop (the 2.0 tables); GMKtec EVO-X2 (earlier releases' tables) |
 | APU | AMD Ryzen AI Max+ 395 with a Radeon 8060S iGPU (gfx1151, RDNA 3.5, 40 compute units) | the same |
 | Memory | 128 GB LPDDR5X, unified: CPU and GPU share it (the GPU uses it as GTT memory) | the same |
-| Power | 70 W firmware ceiling (HP's sustained package power limit). ACPI platform profile `performance`, set at every boot (the firmware default is `balanced`, under which GLM-5.3-Flash decoded at 11.2 tok/s instead of about 24 tok/s); `talus setup` offers the same setting. | About 120 W sustained. No ACPI platform profile: the BIOS power mode is set to its highest sustained mode. |
+| Power | 70 W firmware ceiling (HP's sustained package power limit). ACPI platform profile `performance`, set at every boot (the firmware default is `balanced`, under which GLM-5.3-Flash decoded at 11.2 tok/s instead of about 24 tok/s); `talus setup` offers the same setting. | Framework Desktop: about 125 to 148 W sustained, ACPI platform profile `performance`. GMKtec EVO-X2: about 120 W sustained; no ACPI platform profile, the BIOS power mode set to its highest sustained mode. |
 | Kernel / boot | Linux 7.0, headless (`multi-user.target`, no desktop session). Kernel parameters: `ttm.pages_limit=31457280 ttm.page_pool_size=31457280` (GPU memory pool 120 GiB instead of the default), `kho=off` (Ubuntu's default kexec-handover reserve otherwise keeps about 9 GiB away from the GPU), `amd_iommu=off`, `amdgpu.lockup_timeout=10000,60000,10000,10000` (compute jobs may run 60 s). GLM-5.3-Flash and MiMo-V2.6-Flash do not fit without the first two. `amd_iommu=off` turns the IOMMU off: we have not measured its effect on speed (Talus runs with it on), it makes the NPU unavailable, and `talus setup` does not set it. See [MODELS.md](MODELS.md#system-setup). | The same kernel parameters, `amd_iommu=off` included |
 | OS / runtime | Linux; ROCm SDK 10.2.0a20261014 | the same |
 
@@ -22,7 +22,7 @@ Which figures come from which machine:
 
 | Figures | Machine | Build |
 |---|---|---|
-| Speed of the current release (RESULTS "Speed" tables, the README's first table) | desktop | the v0.1.9 release candidate tarball (rc1; the same engine source as the published tarball, see RESULTS) |
+| Speed of the current release (RESULTS "Speed" tables, the README's first table) | desktop | the v2.0.0 release candidate tarball (rc1; the same engine source as the published tarball, see RESULTS) |
 | The previous release on the same machine (RESULTS "v0.1.2" rows and the change table) | desktop | the published v0.1.2 tarball, interleaved with the current release in the same session |
 | Qwen3.8-27B 4-bit weights against BF16 (RESULTS) | desktop | v0.1.2 (release candidate 2); not re-measured for v0.1.3 |
 | Quality gates of the current release | laptop (some soaks on the desktop; RESULTS names the machine) | the same release (RESULTS says which build each gate ran on) |
@@ -127,7 +127,12 @@ the laptop, with the release candidate tarball and its `talus-server`):
 | Soak | Continuous mixed traffic on the served configuration (below) | see below |
 
 The needle prompts use temperature 1.0 / top-p 0.95 with a fixed seed. The agentic smoke test runs the model's own
-sampling defaults. 64K-context configurations (GLM-5.3-Flash, and Qwen3.8-27B in the release runs) let opencode compact the conversation.
+sampling defaults. The agent client sends each request with a maximum of 32,000 output tokens (opencode's `limit.output`;
+32,000 is the largest value opencode accepts). With the earlier 16,384, Laguna-S-2.1 sometimes spent more than that on
+one reasoning step of the viewport-impl task and was cut off mid-thought; this happened on every version and machine we
+tried, not only on 2.0 (18 of 25 clean runs passed at 16,384, 3 of 3 at 32,000).
+MiMo and DeepSeek never came near either limit. The agent's tools may read the task's Go dependencies; the upstream
+reference solution stays hidden. 64K-context configurations (GLM-5.3-Flash, and Qwen3.8-27B in the release runs) let opencode compact the conversation.
 
 ### KLD references per model
 

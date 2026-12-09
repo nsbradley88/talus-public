@@ -44,6 +44,15 @@ struct PrefillStats {
 namespace strata::core { class MtpDrafter; }
 namespace strata::prefill {
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-prefill L1b (d), STRATA_Q4_HOST_TIMING=1: "talus q4 timing: +<ms since q4_host_t0> <what> <a> <b>" on stderr.
+bool q4_host_timing();
+void q4_host_t0();
+void q4_host_mark(const char* what, long long a = -1, long long b = -1);
+/// q4-prefill L1b (c): extra direct readers of the PLE table (the same file; no row cache) that share a prompt chunk's gather
+/// with the session's own table, each a disjoint token range: the same rows, the same bytes. Empty = one reader.
+void q4_set_ple_readers(std::vector<kernels::PleTable*> readers);
+#endif
 class Prefill {
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
@@ -127,6 +136,17 @@ public:
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
     bool run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-prefill L1b (b): start the PLE row gather of the FIRST chunk of a coming run(tokens, n, pos0) now, on a thread,
+    /// while the caller still resets or restores the session; `prev0` / `prev1` are the two tokens before pos0 that the
+    /// run will find in ss.ple_prev. The run adopts it when its first chunk matches (the same tokens, prev, chunk size and
+    /// host buffer), otherwise waits for it and gathers as before: the same rows into the same buffer, so the result is
+    /// bit for bit the same. Single-stage C++ prompt path only. STRATA_Q4_PLE_EARLY=0 turns it off.
+    void ple_prefetch_first(const int64_t* tokens, int64_t n, int64_t pos0, int32_t prev0, int32_t prev1);
+    /// Waits for a prefetch no run adopted and drops it (before anything else reads the PLE table: the verify windows,
+    /// decode). Cheap when there is none.
+    void ple_prefetch_cancel();
+#endif
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -140,6 +160,26 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// Optional DFlash2 hidden-state taps during batched prefill: 5 device buffers (`tap_cap * n_embd` floats each)
+    /// plus the 5 target layer indices (`tap_layers[0..4]`) and an end-of-chunk injection callback.
+    /// Null (default): zero overhead, qwen4exp-p2 unaffected.
+    void set_dflash_taps(float* const* taps, const int* tap_layers, int tap_cap,
+                         std::function<bool(int n_rows, int64_t pos0, void* stream, std::string& err)> on_inject) {
+        if (taps != nullptr && tap_layers != nullptr && tap_cap > 0) {
+            for (int i = 0; i < 5; ++i) { dflash_taps_[i] = taps[i]; dflash_tap_layers_[i] = tap_layers[i]; }
+            dflash_tap_cap_ = tap_cap;
+            dflash_on_inject_ = std::move(on_inject);
+            dflash_taps_on_ = true;
+        } else {
+            for (int i = 0; i < 5; ++i) { dflash_taps_[i] = nullptr; dflash_tap_layers_[i] = -1; }
+            dflash_tap_cap_ = 0;
+            dflash_on_inject_ = nullptr;
+            dflash_taps_on_ = false;
+        }
+    }
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
@@ -213,7 +253,20 @@ private:
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    struct PlePre;                          ///< ple_prefetch_first's gather in flight (prefill.cpp)
+    std::unique_ptr<PlePre> ple_pre_;
+    static bool q4_ple_gather(Impl& m, const int64_t* tokens, int64_t n, const int32_t prev0[2], int64_t c0, int buf,
+                              std::string& e);
+#endif
     PrefillStats stats_;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    bool dflash_taps_on_ = false;
+    float* dflash_taps_[5] = {};
+    int dflash_tap_layers_[5] = {-1, -1, -1, -1, -1};
+    int dflash_tap_cap_ = 0;
+    std::function<bool(int, int64_t, void*, std::string&)> dflash_on_inject_;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 };
 
 }  // namespace strata::prefill

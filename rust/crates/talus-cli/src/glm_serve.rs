@@ -414,7 +414,7 @@ impl talus_mem::pressure::Shed for GlmBackend {
     /// GLM's warm resume is not bitwise the cold read (rd-mempr wc, 2026-10-31): a resumed window below 1152 rows
     /// (288 experts x pf_w16_moe_min_rows 32) runs the MMQ expert path where the cold run's 4096-row window runs the
     /// fp16 (w16) experts. So a dropped snapshot can change the next turn's text (it completes as a cold run); shed
-    /// last (operator option A). Exact when every window takes w16 (STRATA_PF_W16_MOE_MIN=0) or the snapshot grid is
+    /// last. Exact when every window takes w16 (STRATA_PF_W16_MOE_MIN=0) or the snapshot grid is
     /// the chunk (GLM_SNAP_GRID=4096).
     fn inexact(&self, class: talus_mem::pressure::ShedClass) -> bool {
         class == talus_mem::pressure::ShedClass::PromptSnapshots

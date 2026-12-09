@@ -85,6 +85,12 @@ Run the same command again at any time: finished steps are skipped and a stopped
   table, setup also says what stops a model from fitting on your machine right now.
 - One model serves at a time. Install several to switch between them in `talus-tui`.
 - Qwen3.8-Flash-Next's license has a condition for businesses that offer inference as a service; setup shows it.
+- From 2.0 the list has a sixth entry, **DeepSeek V4.1 Flash (Preview)**: exact output, no speed claims yet
+  ([MODELS.md](MODELS.md#deepseek-v41-flash-preview)).
+- From 2.0 the list also has **Qwen4-35B-A3B**, with the DFlash2 drafter by default; setup's MTP choice selects the
+  model's MTP drafter instead ([MODELS.md](MODELS.md#qwen4-35b-a3b)).
+- From 2.0, for Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B setup also downloads the model's vision projector
+  (about 0.9 GB) so the model takes images; `--advanced` can leave it out ([MODELS.md](MODELS.md#images)).
 
 Setup checks the free disk space before it downloads anything. Downloads come from the Hugging Face repositories
 listed in [MODELS.md](MODELS.md), resume where they stopped, and are checked against the SHA-256 their repositories
@@ -131,7 +137,11 @@ server is still started once, in the background, unless you add `--no-start`. Th
 
   `talus-tui` reads `TALUS_API_KEY` too, and can make a new key (Server > API key).
 - `talus-tui` is the dashboard: speed, memory, switching models, tuning.
-- Without the service, `talus serve` starts the server in the terminal.
+- `talus start`, `talus stop` and `talus status` control the server either way: with the user service they run
+  `systemctl --user start|stop talus`; without it, `talus start` runs the server in the background (log in
+  `~/.local/state/talus/server.log`) and `talus stop` stops that server (it waits up to 90 s for a running request to
+  finish). `talus status` says whether it runs, how it was started, its pid, port, model and health.
+- `talus serve` runs the server in the terminal instead (what the service runs).
 - To start the service at boot without logging in: `loginctl enable-linger`.
 - GLM-5.3-Flash needs the machine without a desktop session:
   `sudo systemctl set-default multi-user.target` and a reboot (`graphical.target` undoes it).

@@ -39,6 +39,9 @@ pub struct TkQwen4ExpServeInfo {
     pub message_checkpoint_env: i32,
     pub n_eos: usize,
     pub eos_ids: [i64; 16],
+    /// q4-prefill: the serve loop's prompt chunk (`talus_qwen4exp_kernels.h`, Qwen4 builds only; `state::q4_finalize_cuts`)
+    #[cfg(feature = "qwen4_35b")]
+    pub prefill_chunk: i64,
 }
 
 impl Default for TkQwen4ExpServeInfo {
@@ -259,6 +262,27 @@ pub struct TkQwen4ExpRustDriver {
         Option<unsafe extern "C" fn(user_data: *mut c_void, ctx: *mut TkQwen4ExpServeCtx) -> c_int>,
     pub run_generate_loop:
         Option<unsafe extern "C" fn(user_data: *mut c_void, ctx: *mut TkQwen4ExpGenCtx) -> c_int>,
+    /// (appended) the request about to start has an explicit seed > 0 (STRATA_SPEC_SEED_ISOLATE)
+    #[cfg(feature = "qwen4_35b")]
+    pub set_request_seeded: Option<unsafe extern "C" fn(user_data: *mut c_void, seeded: c_int)>,
+    /// (appended) Qwen4 images on the C++ serve loop: the pictures of the last GENI pixel-form line, encoded, rows in host
+    /// memory (talus_qwen4exp_kernels.h `geni_pixels`)
+    #[cfg(feature = "qwen4_35b")]
+    #[allow(clippy::type_complexity)]
+    pub geni_pixels: Option<
+        unsafe extern "C" fn(
+            user_data: *mut c_void,
+            img_keys: *const u64,
+            n_keys: usize,
+            n_embd: i64,
+            out_rows: *mut *const f32,
+            out_grids: *mut *const i64,
+            out_n_images: *mut usize,
+            out_ms: *mut c_double,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> c_int,
+    >,
 }
 
 pub type FnRunWithRustDriver = unsafe extern "C" fn(

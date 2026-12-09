@@ -13,6 +13,7 @@ members = [
     "crates/talus-state",
     "crates/talus-sched",
     "crates/talus-text",
+    "crates/talus-vision",
     "crates/talus-server",
     "crates/talus-cli",
     "crates/talus-cluster",
@@ -21,11 +22,13 @@ members = [
     "crates/talus-setup",
     "crates/talus-bench-core",
     "crates/talus-bench",
+    "crates/talus-xstore",
     "tools/oracle",
+    "third_party/deepseek-recipe-encoding",
 ]
 
 [workspace.package]
-version = "0.1.9"
+version = "2.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -42,6 +45,7 @@ talus-spec = { path = "crates/talus-spec" }
 talus-state = { path = "crates/talus-state" }
 talus-sched = { path = "crates/talus-sched" }
 talus-text = { path = "crates/talus-text" }
+talus-vision = { path = "crates/talus-vision" }
 talus-server = { path = "crates/talus-server" }
 talus-cli = { path = "crates/talus-cli" }
 talus-cluster = { path = "crates/talus-cluster" }

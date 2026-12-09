@@ -10,6 +10,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -616,6 +618,85 @@ struct MimoSplit<29> { // IQ1_M
     }
 };
 
+// ds-iq1s (talus#103 M3a): IQ1_S, one fp16 d per 256 values and per 32-value sub-block a 3-bit scale + delta sign in
+// qh. The dot is llama.cpp's vec_dot_iq1_s_q8_1 expression (the q8_1 block's sum, ds.y, carries the delta term), so a
+// lane's partials match mul_mat_vec_q's; with mimo_reduce_rows_hi (the xor 16 -> 1 tree) the outputs are bitwise.
+template <>
+struct MimoSplit<19> { // IQ1_S
+    using blk    = block_iq1_s;
+    using grid_t = uint32_t;
+    static constexpr int QK       = 256;
+    static constexpr int GRID_LEN = 2048;
+
+    struct Raw {
+        int      qs_packed;
+        uint16_t qh;
+        half     d;
+    };
+
+    struct W {
+        int   g[8];
+        float d1q;
+        float delta;
+    };
+
+    __device__ __forceinline__ static const grid_t* global_grid() {
+        return iq1s_grid_gpu;
+    }
+
+    __device__ __forceinline__ static void init_grid(grid_t* s_grid, int tid, int nthreads) {
+        const grid_t* g = global_grid();
+        for (int i = tid; i < GRID_LEN; i += nthreads) {
+            s_grid[i] = g[i];
+        }
+    }
+
+    __device__ __forceinline__ static Raw load_raw(
+        const blk* __restrict__ bq1_row,
+        int                     kbx,
+        int                     sub)
+    {
+        const blk* bq1 = bq1_row + kbx;
+        return {load_i32_align2(bq1->qs + 4 * sub), bq1->qh[sub], bq1->d};
+    }
+
+    __device__ __forceinline__ static W unpack_w(
+        const Raw&                 raw,
+        const grid_t* __restrict__ grid_lut)
+    {
+        const uint8_t* qs = reinterpret_cast<const uint8_t*>(&raw.qs_packed);
+        const int qh = raw.qh;
+        W r;
+        #pragma unroll
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const int grid = static_cast<int>(grid_lut[qs[l0 / 2] | (((qh >> 3 * (l0 / 2)) & 0x07) << 8)]);
+            r.g[l0 + 0] = (grid >> 0) & 0x0F0F0F0F;
+            r.g[l0 + 1] = (grid >> 4) & 0x0F0F0F0F;
+        }
+        r.d1q   = __half2float(raw.d) * static_cast<float>(2 * ((qh >> 12) & 7) + 1);   // exact (11 x 4 bits)
+        r.delta = (qh & 0x8000) ? -1.0f - IQ1S_DELTA : -1.0f + IQ1S_DELTA;              // -9/8 or -7/8, exact
+        return r;
+    }
+
+    __device__ __forceinline__ static W load_w(
+        const blk* __restrict__ bq1_row,
+        int                     kbx,
+        int                     sub,
+        const grid_t* __restrict__ grid_lut)
+    {
+        return unpack_w(load_raw(bq1_row, kbx, sub), grid_lut);
+    }
+
+    __device__ __forceinline__ static float dot(const W& r, const int u[8], float d8, float s8) {
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sumi = STRATA_DP4A(r.g[j], u[j], sumi);
+        }
+        return r.d1q * (d8 * sumi + s8 * r.delta);
+    }
+};
+
 template <>
 struct MimoSplit<10> { // Q2_K
     using blk    = block_q2_K;
@@ -699,6 +780,7 @@ struct MimoSplit<10> { // Q2_K
 struct RegQ8 {
     int   u[8];
     float d8;
+    float s8;   // the block's sum (ds.y): IQ1_S's delta term only (dead code for the other types)
 
     __device__ __forceinline__ void load(const block_q8_1* __restrict__ bq8, int sub) {
         const int* q32 = reinterpret_cast<const int*>(bq8[sub].qs);
@@ -706,9 +788,34 @@ struct RegQ8 {
         for (int j = 0; j < 8; ++j) {
             u[j] = q32[j];
         }
-        d8 = __low2float(bq8[sub].ds);
+        const float2 ds = __half22float2(bq8[sub].ds);
+        d8 = ds.x;
+        s8 = ds.y;
     }
 };
+
+// ds-iq1s: one dot call for every MimoSplit (IQ1_S also takes the q8_1 block's sum)
+template <int TY, typename S>
+__device__ __forceinline__ float mimo_dot(const typename S::W& wv, const RegQ8& q) {
+    if constexpr (TY == 19) return S::dot(wv, q.u, q.d8, q.s8);
+    else return S::dot(wv, q.u, q.d8);
+}
+
+// ds-iq1s: mimo_reduce_rows with llama.cpp's warp_reduce_sum tree (xor 16, 8, 4, 2, 1; mimo_reduce_rows is 1 -> 16):
+// the pair sums of every level are the same floats as mul_mat_vec_q's (float addition commutes), so each row's sum is
+// bitwise its one-row-per-warp result. Row r ends on the lanes with (bit 3, bit 4) = (r >> 1, r & 1).
+template <int ROWS>
+__device__ __forceinline__ float mimo_reduce_rows_hi(float (&acc)[ROWS], int lane) {
+    static_assert(ROWS == 4, "mimo_reduce_rows_hi requires ROWS == 4");
+    const bool b4 = (lane & 16) != 0, b3 = (lane & 8) != 0;
+    const float s01 = (b4 ? acc[1] : acc[0]) + __shfl_xor(b4 ? acc[0] : acc[1], 16, 32);
+    const float s23 = (b4 ? acc[3] : acc[2]) + __shfl_xor(b4 ? acc[2] : acc[3], 16, 32);
+    float v = (b3 ? s23 : s01) + __shfl_xor(b3 ? s01 : s23, 8, 32);
+    v += __shfl_xor(v, 4, 32);
+    v += __shfl_xor(v, 2, 32);
+    v += __shfl_xor(v, 1, 32);
+    return v;
+}
 
 __device__ __forceinline__ int mimo_slot_to_xcol(int slot, bool x_per_id, int x_group) {
     if (!x_per_id) return 0;
@@ -804,6 +911,28 @@ void mimo_mmvq_ids_kernel(
         const block_q8_1* x0 = x_all + static_cast<std::size_t>(x_col0) * q8_pr;
         float acc0[ROWS] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+        if constexpr (TY == 19) {
+            // ds-iq1s: up to PF of this lane's blocks (kbx, kbx + 4, ..) loaded before any is used (DeepSeek's down has
+            // only 9 superblocks per row: 3 dependent load -> use rounds otherwise); same per-lane order, bitwise
+            constexpr int PF = 3;
+            for (int kb0 = grp; kb0 < bpr; kb0 += 4 * PF) {
+                Raw raw[PF][ROWS];
+                RegQ8 rq[PF];
+                #pragma unroll
+                for (int p = 0; p < PF; ++p) {
+                    const int kbx = min(kb0 + 4 * p, bpr - 1);   // (clamped: a valid address, not used past bpr)
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) raw[p][r] = S::load_raw(row_b[r], kbx, sub);
+                    rq[p].load(x0 + kbx * 8, sub);
+                }
+                #pragma unroll
+                for (int p = 0; p < PF; ++p) {
+                    if (kb0 + 4 * p >= bpr) break;
+                    #pragma unroll
+                    for (int r = 0; r < ROWS; ++r) acc0[r] += mimo_dot<TY, S>(S::unpack_w(raw[p][r], grid), rq[p]);
+                }
+            }
+        } else
         for (int kbx = grp; kbx < bpr; kbx += 4) {
             Raw raw[ROWS];
             #pragma unroll
@@ -815,10 +944,19 @@ void mimo_mmvq_ids_kernel(
             #pragma unroll
             for (int r = 0; r < ROWS; ++r) {
                 const W wv = S::unpack_w(raw[r], grid);
-                acc0[r] += S::dot(wv, rq8.u, rq8.d8);
+                acc0[r] += mimo_dot<TY, S>(wv, rq8);
             }
         }
 
+        if constexpr (TY == 19) {   // llama.cpp's reduction tree (bitwise mul_mat_vec_q): row r on lanes 8 (r >> 1) + 16 (r & 1) + 0..7
+            const float sum0 = mimo_reduce_rows_hi<ROWS>(acc0, lane);
+            const int r = ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+            if ((lane & 7) == 0 && row0 + r < n_out) {
+                y_base[static_cast<std::size_t>(s0) * n_out + row0 + r] = sum0;
+                if (s1 >= 0) y_base[static_cast<std::size_t>(s1) * n_out + row0 + r] = sum0;
+            }
+            return;
+        }
         const float sum0 = mimo_reduce_rows<ROWS>(acc0, lane);
         if (lane < ROWS && row0 + lane < n_out) {
             y_base[static_cast<std::size_t>(s0) * n_out + row0 + lane] = sum0;
@@ -849,11 +987,21 @@ void mimo_mmvq_ids_kernel(
         #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
             const W wv = S::unpack_w(raw[r], grid);
-            acc0[r] += S::dot(wv, rq0.u, rq0.d8);
-            acc1[r] += S::dot(wv, rq1.u, rq1.d8);
+            acc0[r] += mimo_dot<TY, S>(wv, rq0);
+            acc1[r] += mimo_dot<TY, S>(wv, rq1);
         }
     }
 
+    if constexpr (TY == 19) {
+        const float sum0 = mimo_reduce_rows_hi<ROWS>(acc0, lane);
+        const float sum1 = mimo_reduce_rows_hi<ROWS>(acc1, lane);
+        const int r = ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+        if ((lane & 7) == 0 && row0 + r < n_out) {
+            y_base[static_cast<std::size_t>(s0) * n_out + row0 + r] = sum0;
+            y_base[static_cast<std::size_t>(s1) * n_out + row0 + r] = sum1;
+        }
+        return;
+    }
     const float sum0 = mimo_reduce_rows<ROWS>(acc0, lane);
     const float sum1 = mimo_reduce_rows<ROWS>(acc1, lane);
     if (lane < ROWS && row0 + lane < n_out) {
@@ -900,6 +1048,206 @@ void launch_mimo_mmvq_ids(
         static_cast<const char*>(weights2),
         y2,
         x_group > 0 ? x_group : 1);
+}
+
+// ============================================================================
+// 1b. ds-ids (talus#103 M3): DeepSeek V4.1 expert mat-vec, same MimoSplit decoders and per-lane block order as
+//     mimo_mmvq_ids (lane = 8 grp + sub: superblocks grp, grp + 4, .., 32-value sub-block sub - also llama.cpp's
+//     mul_mat_vec_q order on gfx1151: one warp per row, vdr 2 / qi 16 for the IQ2 types, vdr 1 / qi 8 for IQ1_S),
+//     with llama.cpp's warp_reduce_sum tree (xor 16 -> 1): bitwise mul_mat_vec_q. mimo_mmvq_ids keeps its own tree
+//     (MiMo's shipped output). RG: row groups of 4 per wave (1 or 2: 8 rows); PRE: all of a lane's superblocks
+//     (bpr <= 4 PF) loaded before the first dot (DeepSeek's 2304-input down: 9 superblocks, 3 per lane at most).
+// ============================================================================
+// R4 (variant 5, IQ1_S only): balanced lanes on the R4 repack (talus_ds_repack_r4): per 4-row group and superblock
+//     one 200-byte chunk {qs dword [32], qh [32], d [4]}, entry 4 sub + q = row q's 32-value sub-block sub, so the wave
+//     reads its 4 rows x 256 values with coalesced dword / short loads (the 50-byte block makes the plain qs load two
+//     2-byte loads). Same bytes, same values, same arithmetic: bitwise variant 4.
+// (Loading all 9 chunks before the first dot was slower.)
+template <int TY, int RG, bool PRE, bool BAL = false, bool R4 = false>
+__global__ __launch_bounds__(128, 3)
+void ds_mmvq_ids_kernel(
+    const char*         __restrict__ weights,
+    std::size_t                      expert_bytes,
+    const std::int32_t* __restrict__ ids,
+    int                              n_ids,
+    const char*         __restrict__ x_q8_1,
+    bool                             x_per_id,
+    float*              __restrict__ y,
+    int                              n_in,
+    int                              n_out,
+    const char*         __restrict__ weights2,
+    float*              __restrict__ y2,
+    int                              x_group)
+{
+    using S   = MimoSplit<TY>;
+    using blk = typename S::blk;
+    using Raw = typename S::Raw;
+    constexpr int WARPS = 4, ROWS = 4, NR = ROWS * RG, PF = 3;
+
+    const int k = static_cast<int>(blockIdx.y);
+    if (k >= n_ids) return;
+    const int e = ids[k];
+    if (e < 0) return;
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    // duplicate experts in a window: the first slot of a pair computes both (as mimo_mmvq_ids)
+    int s0 = k, s1 = -1;
+    if (n_ids > 1 && n_ids <= 64) {
+        const int id0 = (lane < n_ids) ? ids[lane] : -2;
+        const int id1 = (lane + 32 < n_ids) ? ids[lane + 32] : -2;
+        const std::uint64_t mask = static_cast<std::uint64_t>(static_cast<std::uint32_t>(__ballot(id0 == e))) |
+                                   (static_cast<std::uint64_t>(static_cast<std::uint32_t>(__ballot(id1 == e))) << 32);
+        const std::uint64_t below = (k == 0) ? 0ULL : ((1ULL << k) - 1ULL);
+        if ((__popcll(mask & below) & 1) != 0) return;
+        const std::uint64_t above = mask & (~((below << 1) | 1ULL));
+        if (above != 0ULL) s1 = __ffsll(static_cast<unsigned long long>(above)) - 1;
+    }
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + warp) * NR;
+    if (row0 >= n_out) return;
+    const char* w_base = (blockIdx.z == 0) ? weights : weights2;
+    float*      y_base = (blockIdx.z == 0) ? y : y2;
+    const int bpr = n_in / S::QK, q8_pr = n_in / QK8_1, grp = lane >> 3, sub = lane & 7;
+    const blk* w_exp = reinterpret_cast<const blk*>(w_base + static_cast<std::size_t>(e) * expert_bytes);
+    const blk* row_b[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) row_b[r] = w_exp + static_cast<std::size_t>(min(row0 + r, n_out - 1)) * bpr;
+    const auto* x_all = reinterpret_cast<const block_q8_1*>(x_q8_1);
+    const int xc0 = mimo_slot_to_xcol(s0, x_per_id, x_group);
+    const int xc1 = (s1 >= 0) ? mimo_slot_to_xcol(s1, x_per_id, x_group) : xc0;
+    const bool two = s1 >= 0 && xc1 != xc0;
+    const block_q8_1* x0 = x_all + static_cast<std::size_t>(xc0) * q8_pr;
+    const block_q8_1* x1 = x_all + static_cast<std::size_t>(xc1) * q8_pr;
+    float acc0[NR], acc1[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) acc0[r] = acc1[r] = 0.0f;
+    const typename S::grid_t* grid = S::global_grid();
+    if constexpr (BAL) {
+        // balanced (variant 4): lane (sub = lane >> 2, row q = lane & 3) walks ALL superblocks of its row and 32-value
+        // sub-block, keeping the four llama.cpp lane partials P[g] = sum over kbx = g, g + 4, .. (same order, from +0)
+        // apart; a 4 x 4 transpose through LDS then gives every lane (g, sub) its four row partials, and the same
+        // reduction tree runs. Every lane does bpr dots (the loop layout gives 3/2/2/2 superblock steps at bpr 9).
+        static_assert(RG == 1, "balanced: 4 rows per wave");
+        static_assert(!R4 || TY == 19, "R4: IQ1_S only");
+        if (!two || R4) {
+            __shared__ float tr[4][4][32];   // [wave][slot][lane]
+            const int bq = lane & 3, bsub = lane >> 2;
+            const blk* rowp = w_exp + static_cast<std::size_t>(min(row0 + bq, n_out - 1)) * bpr;   // (no dynamic index into row_b)
+            const char* r4p = w_base + static_cast<std::size_t>(e) * expert_bytes + static_cast<std::size_t>(row0 / 4) * bpr * 200;
+            auto ld_r4 = [&](int kbx) {
+                Raw raw{};
+                if constexpr (TY == 19) {
+                    const char* c = r4p + static_cast<std::size_t>(kbx) * 200;
+                    raw = {reinterpret_cast<const int*>(c)[lane], reinterpret_cast<const uint16_t*>(c + 128)[lane],
+                           reinterpret_cast<const half*>(c + 192)[bq]};
+                }
+                return raw;
+            };
+            auto bal = [&](const block_q8_1* xc) {
+                float P[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (int kb0 = 0; kb0 < bpr; kb0 += 4) {
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const int kbx = kb0 + g;
+                        if (kbx < bpr) {
+                            Raw raw;
+                            if constexpr (R4) {
+                                raw = ld_r4(kbx);
+                            } else {
+                                raw = S::load_raw(rowp, kbx, bsub);
+                            }
+                            RegQ8 q;
+                            q.load(xc + kbx * 8, bsub);
+                            P[g] += mimo_dot<TY, S>(S::unpack_w(raw, grid), q);
+                        }
+                    }
+                }
+                // value (row q, group g, sub): balanced lane 4 sub + q slot g -> loop-layout lane 8 g + sub slot q
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) tr[warp][bq][8 * g + bsub] = P[g];
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+                float a0[ROWS];
+                #pragma unroll
+                for (int r = 0; r < ROWS; ++r) a0[r] = tr[warp][r][lane];
+                __builtin_amdgcn_wave_barrier();
+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+                return mimo_reduce_rows_hi<ROWS>(a0, lane);
+            };
+            const float v0 = bal(x0);
+            const float v1 = two ? bal(x1) : v0;
+            const int row = row0 + ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+            if ((lane & 7) == 0 && row < n_out) {
+                y_base[static_cast<std::size_t>(s0) * n_out + row] = v0;
+                if (s1 >= 0) y_base[static_cast<std::size_t>(s1) * n_out + row] = v1;
+            }
+            return;
+        }
+    }
+    auto step = [&](const Raw (&raw)[NR], const RegQ8& q0, const RegQ8& q1) {
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const auto wv = S::unpack_w(raw[r], grid);
+            acc0[r] += mimo_dot<TY, S>(wv, q0);
+            if (two) acc1[r] += mimo_dot<TY, S>(wv, q1);
+        }
+    };
+    if constexpr (PRE) {
+        for (int kb0 = grp; kb0 < bpr; kb0 += 4 * PF) {
+            Raw raw[PF][NR];
+            RegQ8 q0[PF], q1[PF];
+            #pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                const int kbx = min(kb0 + 4 * p, bpr - 1);
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) raw[p][r] = S::load_raw(row_b[r], kbx, sub);
+                q0[p].load(x0 + kbx * 8, sub);
+                if (two) q1[p].load(x1 + kbx * 8, sub);
+            }
+            #pragma unroll
+            for (int p = 0; p < PF; ++p) {
+                if (kb0 + 4 * p >= bpr) break;
+                step(raw[p], q0[p], q1[p]);
+            }
+        }
+    } else {
+        for (int kbx = grp; kbx < bpr; kbx += 4) {
+            Raw raw[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) raw[r] = S::load_raw(row_b[r], kbx, sub);
+            RegQ8 q0, q1;
+            q0.load(x0 + kbx * 8, sub);
+            if (two) q1.load(x1 + kbx * 8, sub);
+            step(raw, q0, q1);
+        }
+    }
+    const int rl = ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);   // this lane's row in each group of 4 after the tree
+    #pragma unroll
+    for (int g = 0; g < RG; ++g) {
+        float a0[ROWS] = {acc0[4 * g], acc0[4 * g + 1], acc0[4 * g + 2], acc0[4 * g + 3]};
+        const float v0 = mimo_reduce_rows_hi<ROWS>(a0, lane);
+        float v1 = 0.0f;
+        if (two) {
+            float a1[ROWS] = {acc1[4 * g], acc1[4 * g + 1], acc1[4 * g + 2], acc1[4 * g + 3]};
+            v1 = mimo_reduce_rows_hi<ROWS>(a1, lane);
+        }
+        const int row = row0 + 4 * g + rl;
+        if ((lane & 7) == 0 && row < n_out) {
+            y_base[static_cast<std::size_t>(s0) * n_out + row] = v0;
+            if (s1 >= 0) y_base[static_cast<std::size_t>(s1) * n_out + row] = two ? v1 : v0;
+        }
+    }
+}
+
+template <int TY, int RG, bool PRE, bool BAL = false, bool R4 = false>
+void launch_ds_mmvq_ids(const void* weights, std::size_t expert_bytes, const std::int32_t* ids, int n_ids, const void* x_q8_1,
+                        bool x_per_id, float* y, int n_in, int n_out, void* stream, const void* weights2, float* y2, int x_group) {
+    const int b_rows = 4 * 4 * RG;
+    const dim3 grid(static_cast<unsigned int>((n_out + b_rows - 1) / b_rows), static_cast<unsigned int>(n_ids),
+                    (weights2 != nullptr && y2 != nullptr) ? 2u : 1u);
+    ds_mmvq_ids_kernel<TY, RG, PRE, BAL, R4><<<grid, dim3(128), 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const char*>(weights), expert_bytes, ids, n_ids, static_cast<const char*>(x_q8_1), x_per_id, y, n_in, n_out,
+        static_cast<const char*>(weights2), y2, x_group > 0 ? x_group : 1);
 }
 
 // ============================================================================
@@ -3381,9 +3729,47 @@ void mimo_mmvq_ids(
         case 21: launch_mimo_mmvq_ids<21>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); break;
         case 22: launch_mimo_mmvq_ids<22>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); break;
         case 29: launch_mimo_mmvq_ids<29>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); break;
+        case 19: launch_mimo_mmvq_ids<19>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); break;
         case 10: launch_mimo_mmvq_ids<10>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); break;
         default: break;
     }
+}
+
+// ds-ids: variant 0 = rows 4 / wave, loop; 1 = rows 4, all superblocks preloaded; 2 = rows 8 (2 groups), loop;
+// 3 = rows 8, preloaded; 4 = balanced lanes (one row x sub-block per lane, LDS transpose). default (-1): DS_IDS_VER,
+// else 4 for <= 12 superblocks per row, 0 otherwise. All variants bitwise llama.cpp b11972 mul_mat_vec_q.
+bool ds_mmvq_ids(int ggml_type, const void* weights, std::size_t expert_bytes, const std::int32_t* ids, int n_ids,
+                 const void* x_q8_1, bool x_per_id, float* y, int n_in, int n_out, void* stream, const void* weights2,
+                 float* y2, int x_group, int ver)
+{
+    if (n_ids <= 0 || n_in <= 0 || n_out <= 0 || n_in % 256 != 0) return false;
+    static const int env = [] { const char* v = std::getenv("DS_IDS_VER"); return v ? std::atoi(v) : -1; }();
+    // Measured (top-6, medians of 5): balanced lanes (4) for the 2304-input down (9 superblocks per row:
+    // the larger share of peak bandwidth for every type), the
+    // plain loop (0) for the 5120-input gate/up (v4 slower there); v1..v3 slower everywhere
+    if (ver < 0) ver = env >= 0 ? env : (n_in / 256 <= 12 ? 4 : 0);
+    TALUS_VTRACE("ds_mmvq_ids", weights2 ? "pair" : "one", ggml_type, ver, n_ids, n_out);
+#define DS_IDS_CASE(T)                                                                                                     \
+    case T:                                                                                                                \
+        switch (ver) {                                                                                                     \
+            case 0: launch_ds_mmvq_ids<T, 1, false>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true; \
+            case 1: launch_ds_mmvq_ids<T, 1, true>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true;  \
+            case 2: launch_ds_mmvq_ids<T, 2, false>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true; \
+            case 3: launch_ds_mmvq_ids<T, 2, true>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true;  \
+            case 4: launch_ds_mmvq_ids<T, 1, false, true>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true; \
+            case 5: if constexpr (T == 19) { if (n_out % 4) return false; launch_ds_mmvq_ids<T, 1, false, true, true>(weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream, weights2, y2, x_group); return true; } \
+                    return false;                                                                                  \
+            default: return false;                                                                                         \
+        }
+    switch (ggml_type) {
+        DS_IDS_CASE(19)
+        DS_IDS_CASE(16)
+        DS_IDS_CASE(17)
+        DS_IDS_CASE(22)
+        DS_IDS_CASE(18) // IQ3_XXS: one down tensor in the GSQ-RCO IQ2_XS set
+        default: return false;
+    }
+#undef DS_IDS_CASE
 }
 
 // S6: the launch plan of mimo_attn_swa_sinks, factored out of it (the same rules, the same order). The
@@ -3932,4 +4318,461 @@ void mimo_rope_qk_store(float* q, float* k, const float* v, int n_tok, int n_hea
         static_cast<half*>(k_pool), static_cast<half*>(v_pool), store_pos, ring, mrope_table());
 }
 
+// ============================================================================
+// ds-ids union (verify rank 2, TALUS_DS_VUNION; opt-in): the routed experts of a verify call grouped by DISTINCT slot on
+// the device (the decode-path verify launches its experts on device-mapped slot ids, before the host reads them); one
+// workgroup column per distinct slot reads the expert's rows once for up to 8 positions. Per position the arithmetic is
+// the plain loop layout's (lane = 8 grp + sub, superblocks grp, grp + 4, .., acc += mimo_dot from +0, then
+// mimo_reduce_rows_hi): what variant 0 runs per slot, and what variant 4 (balanced) computes per slot too (bench:
+// 3840 compares, 0 mismatches vs the shipped calls). Never the R4 layout (variant 5).
+// EXACTNESS DEPENDS ON THE COMPILER'S FP CONTRACTION for this TU (default for HIP, as for the shipped kernels; do NOT add
+// -ffp-contract=off here, it would change the shipped kernels): in .so aa642cce the union kernel's per-dot FP sequence
+// equals variants 0 / 4 for all four types and both roles (ISA review 2026-11-26). Every rebuild of this .so therefore
+// needs the VK_CHECK arm (union vs shipped shadow) or an ISA FP-sequence check as a gate.
+// ds_ids_union_build (one thread): ids [n] -> uexp [n] (-1 padded) and slots [n][8] (positions ascending, -1 padded); a
+// slot with more than 8 positions takes further entries; negative ids are skipped (outputs untouched, as the shipped
+// kernel's early return).
+// ============================================================================
+__global__ void ds_ids_union_build(const std::int32_t* __restrict__ ids, int n, std::int32_t* __restrict__ uexp,
+                                   std::int32_t* __restrict__ slots) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    for (int u = 0; u < n; ++u) {
+        uexp[u] = -1;
+        for (int c = 0; c < 8; ++c) slots[u * 8 + c] = -1;
+    }
+    int nu = 0;
+    for (int i = 0; i < n; ++i) {
+        const int e = ids[i];
+        if (e < 0) continue;
+        int u = 0;
+        while (u < nu && !(uexp[u] == e && slots[u * 8 + 7] < 0)) ++u;
+        if (u == nu) uexp[nu++] = e;
+        int c = 0;
+        while (slots[u * 8 + c] >= 0) ++c;
+        slots[u * 8 + c] = i;
+    }
+}
+
+template <int TY>
+__global__ __launch_bounds__(128, 3)
+void ds_mmvq_ids_u_kernel(const char* __restrict__ weights, std::size_t expert_bytes, const std::int32_t* __restrict__ uexp,
+                          int n_slots, const std::int32_t* __restrict__ slots, const char* __restrict__ x_q8_1, bool x_per_id,
+                          float* __restrict__ y, int n_in, int n_out, const char* __restrict__ weights2, float* __restrict__ y2,
+                          int x_group)
+{
+    using S   = MimoSplit<TY>;
+    using blk = typename S::blk;
+    using Raw = typename S::Raw;
+    constexpr int WARPS = 4, ROWS = 4, NR = 4, C = 8;
+    const int u = static_cast<int>(blockIdx.y);
+    if (u >= n_slots) return;
+    const int e = uexp[u];
+    if (e < 0) return;
+    int sl[C];
+    #pragma unroll
+    for (int c = 0; c < C; ++c) sl[c] = slots[u * C + c];
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + warp) * NR;
+    if (row0 >= n_out) return;
+    const char* w_base = (blockIdx.z == 0) ? weights : weights2;
+    float*      y_base = (blockIdx.z == 0) ? y : y2;
+    const int bpr = n_in / S::QK, q8_pr = n_in / QK8_1, grp = lane >> 3, sub = lane & 7;
+    const blk* w_exp = reinterpret_cast<const blk*>(w_base + static_cast<std::size_t>(e) * expert_bytes);
+    const blk* row_b[NR];
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) row_b[r] = w_exp + static_cast<std::size_t>(min(row0 + r, n_out - 1)) * bpr;
+    const auto* x_all = reinterpret_cast<const block_q8_1*>(x_q8_1);
+    const block_q8_1* xc[C];
+    #pragma unroll
+    for (int c = 0; c < C; ++c)
+        xc[c] = x_all + static_cast<std::size_t>(mimo_slot_to_xcol(sl[c] >= 0 ? sl[c] : sl[0], x_per_id, x_group)) * q8_pr;
+    float acc[C][NR];
+    #pragma unroll
+    for (int c = 0; c < C; ++c)
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) acc[c][r] = 0.0f;
+    const typename S::grid_t* grid = S::global_grid();
+    for (int kbx = grp; kbx < bpr; kbx += 4) {
+        Raw raw[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) raw[r] = S::load_raw(row_b[r], kbx, sub);
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (sl[c] < 0) break;
+            RegQ8 q;
+            q.load(xc[c] + kbx * 8, sub);
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) acc[c][r] += mimo_dot<TY, S>(S::unpack_w(raw[r], grid), q);
+        }
+    }
+    const int rl = ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+    const int row = row0 + rl;
+    #pragma unroll
+    for (int c = 0; c < C; ++c) {
+        if (sl[c] < 0) break;
+        float a0[ROWS] = {acc[c][0], acc[c][1], acc[c][2], acc[c][3]};
+        const float v = mimo_reduce_rows_hi<ROWS>(a0, lane);
+        if ((lane & 7) == 0 && row < n_out) y_base[static_cast<std::size_t>(sl[c]) * n_out + row] = v;
+    }
+}
+
+template <int TY>
+void launch_ds_mmvq_ids_u(const void* w, std::size_t eb, const std::int32_t* uexp, int n, const std::int32_t* slots, const void* x,
+                          bool xpi, float* y, int n_in, int n_out, void* stream, const void* w2, float* y2, int xg) {
+    const dim3 grid(static_cast<unsigned int>((n_out + 15) / 16), static_cast<unsigned int>(n), (w2 && y2) ? 2u : 1u);
+    ds_mmvq_ids_u_kernel<TY><<<grid, dim3(128), 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const char*>(w), eb, uexp, n, slots, static_cast<const char*>(x), xpi, y, n_in, n_out,
+        static_cast<const char*>(w2), y2, xg > 0 ? xg : 1);
+}
+
+bool ds_mmvq_ids_union(int ty, const void* w, std::size_t eb, const std::int32_t* ids, int n_ids, const void* x, bool xpi, float* y,
+                       int n_in, int n_out, void* stream, const void* w2, float* y2, int xg, std::int32_t* scratch) {
+    if (n_ids <= 0 || n_ids > 64 || n_in % 256 != 0 || n_out <= 0 || scratch == nullptr) return false;
+    std::int32_t* uexp = scratch;
+    std::int32_t* slots = scratch + 64;
+    switch (ty) {
+        case 19: case 16: case 17: case 22: break;
+        default: return false;
+    }
+    ds_ids_union_build<<<1, 64, 0, static_cast<hipStream_t>(stream)>>>(ids, n_ids, uexp, slots);
+    switch (ty) {
+        case 19: launch_ds_mmvq_ids_u<19>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        case 16: launch_ds_mmvq_ids_u<16>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        case 17: launch_ds_mmvq_ids_u<17>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        default: launch_ds_mmvq_ids_u<22>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+    }
+    return true;
+}
+
+// ============================================================================
+// Wide verify union (folded from former sidecar libraries for Talus 2.0):
+// talus_ds_mmvq_ids_u96 / _u144 (+ _reuse). Same contract as talus_ds_mmvq_ids_u with up to 96 / 144 slots, a
+// parallel table build and a per-type looped union kernel; bitwise the sidecars' results. The u64
+// path above is unchanged.
+// ============================================================================
+// parallel closed form of the original single-thread loop (45 cases bitwise, incl. untouched tail).
+// rank r_i = #{j<i : ids[j]==e_i}; position i goes to its expert's floor(r_i/8)-th group, column r_i%8; a group opens at
+// each valid i with r_i%8==0 and takes the number of earlier openings as its index. n <= 256, one block of 256.
+__global__ __launch_bounds__(256) void ds_ids_union_build_p2(const std::int32_t* __restrict__ ids, int n,
+                                                          std::int32_t* __restrict__ uexp, std::int32_t* __restrict__ slots) {
+    __shared__ std::int32_t s_id[256], s_rank[256], s_open[256], s_u[256];
+    const int t = threadIdx.x;
+    const int e = t < n ? ids[t] : -1;
+    s_id[t] = e;
+    __syncthreads();
+    int rank = 0;
+    if (e >= 0)
+        for (int j = 0; j < t; ++j) rank += s_id[j] == e;
+    s_rank[t] = rank;
+    const bool opens = e >= 0 && (rank & 7) == 0;
+    s_open[t] = opens;
+    __syncthreads();
+    int before = 0;
+    for (int j = 0; j < t; ++j) before += s_open[j];
+    if (t < n) {
+        uexp[t] = -1;
+        for (int c = 0; c < 8; ++c) slots[t * 8 + c] = -1;
+    }
+    s_u[t] = before;
+    __syncthreads();
+    if (e >= 0) {
+        const int want = rank & ~7;
+        int start = t;
+        if (want != rank)
+            for (int j = t - 1; j >= 0; --j)
+                if (s_id[j] == e && s_rank[j] == want) { start = j; break; }
+        const int u = s_u[start];
+        if (opens) uexp[u] = e;
+        slots[u * 8 + (rank & 7)] = t;
+    }
+}
+
+// per-type exact variant (bitwise on real routes): grid.y = min(Y, n) walks union rows
+// u = blockIdx.y, + gridDim.y, ... until the first empty one; IQ1_S stages its grid LUT in LDS.
+template <int TY> struct UnionPlan { static constexpr bool LDS = TY == 19; static constexpr int Y = TY == 19 ? 32 : TY == 22 ? 16 : 24; };
+
+// A2: a routed dot as two factors (a, b) with stock result a * b, so the tail can rebuild the stock `acc += a * b`
+// (contracted by the compiler) as fmaf(a, b, acc) (MODE 1) or acc + a * b uncontracted (MODE 2, control).
+template <int TY, typename S>
+__device__ __forceinline__ void a2_parts(const typename S::W& r, const RegQ8& q, float& a, float& b) {
+    if constexpr (TY == 16) {
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = STRATA_DP4A(r.g[j], q.u[j], sumi);
+        sumi = (sumi * r.ls) / 8;
+        a = r.dw * q.d8; b = static_cast<float>(sumi);
+    } else if constexpr (TY == 17 || TY == 22) {
+        int sumi0 = 0, sumi1 = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) sumi0 = STRATA_DP4A(r.g[j], q.u[j], sumi0);
+        #pragma unroll
+        for (int j = 4; j < 8; ++j) sumi1 = STRATA_DP4A(r.g[j], q.u[j], sumi1);
+        const int sumi = (sumi0 * r.ls0 + sumi1 * r.ls1 + (sumi0 + sumi1) / 2) / 4;
+        a = r.dw * q.d8; b = static_cast<float>(sumi);
+    } else {
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sumi = STRATA_DP4A(r.g[j], q.u[j], sumi);
+        a = r.d1q; b = q.d8 * sumi + q.s8 * r.delta;
+    }
+}
+
+template <int TY, bool LDS, int TAIL>
+__global__ __launch_bounds__(128, 3)
+void ds_mmvq_ids_u2_kernel(const char* __restrict__ weights, std::size_t expert_bytes, const std::int32_t* __restrict__ uexp,
+                    int n_slots, const std::int32_t* __restrict__ slots, const char* __restrict__ x_q8_1, bool x_per_id,
+                    float* __restrict__ y, int n_in, int n_out, const char* __restrict__ weights2, float* __restrict__ y2,
+                    int x_group)
+{
+    using S   = MimoSplit<TY>;
+    using blk = typename S::blk;
+    using Raw = typename S::Raw;
+    constexpr int WARPS = 4, ROWS = 4, NR = 4, C = 8;
+    __shared__ typename S::grid_t s_grid[LDS ? S::GRID_LEN : 1];
+    const typename S::grid_t* grid = S::global_grid();
+    if constexpr (LDS) {
+        S::init_grid(s_grid, static_cast<int>(threadIdx.x), 128);
+        __syncthreads();
+        grid = s_grid;
+    }
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int row0 = (static_cast<int>(blockIdx.x) * WARPS + warp) * NR;
+    if (row0 >= n_out) return;
+    const char* w_base = (blockIdx.z == 0) ? weights : weights2;
+    float*      y_base = (blockIdx.z == 0) ? y : y2;
+    const int bpr = n_in / S::QK, q8_pr = n_in / QK8_1, grp = lane >> 3, sub = lane & 7;
+    for (int u = static_cast<int>(blockIdx.y); u < n_slots; u += static_cast<int>(gridDim.y)) {
+        const int e = uexp[u];
+        if (e < 0) break;   // union rows are compact: uexp[0, nu) >= 0, then -1
+        int sl[C];
+        #pragma unroll
+        for (int c = 0; c < C; ++c) sl[c] = slots[u * C + c];
+        const blk* w_exp = reinterpret_cast<const blk*>(w_base + static_cast<std::size_t>(e) * expert_bytes);
+        const blk* row_b[NR];
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) row_b[r] = w_exp + static_cast<std::size_t>(min(row0 + r, n_out - 1)) * bpr;
+        const auto* x_all = reinterpret_cast<const block_q8_1*>(x_q8_1);
+        const block_q8_1* xc[C];
+        #pragma unroll
+        for (int c = 0; c < C; ++c)
+            xc[c] = x_all + static_cast<std::size_t>(mimo_slot_to_xcol(sl[c] >= 0 ? sl[c] : sl[0], x_per_id, x_group)) * q8_pr;
+        float acc[C][NR];
+        #pragma unroll
+        for (int c = 0; c < C; ++c)
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) acc[c][r] = 0.0f;
+        // Phase A2 (TALUS_DS_VDOWN_TAIL; default on in the ds41 edit / chat profiles since 2.0.1, =0 off): when bpr % 4 == 1 (routed down, n_in 2304 = 9 blocks) the last block belongs to
+        // group 0 for all NR rows; stock runs it as a third pass with groups 1-3 idle. TAIL = 1: group g computes row g's dot of
+        // that block as its two factors (a2_parts), shuffled back to group 0, which adds fmaf(a, b, acc) after its second block
+        // (stock order). Bitwise vs stock on real routes; down kernel -7 to -8 %.
+        const int full = (TAIL && (bpr & 3) == 1) ? bpr - 1 : bpr;
+        for (int kbx = grp; kbx < full; kbx += 4) {
+            Raw raw[NR];
+            #pragma unroll
+            for (int r = 0; r < NR; ++r) raw[r] = S::load_raw(row_b[r], kbx, sub);
+            #pragma unroll
+            for (int c = 0; c < C; ++c) {
+                if (sl[c] < 0) break;
+                RegQ8 q;
+                q.load(xc[c] + kbx * 8, sub);
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) acc[c][r] += mimo_dot<TY, S>(S::unpack_w(raw[r], grid), q);
+            }
+        }
+        if (TAIL && full != bpr) {
+            const int kt = bpr - 1;
+            const Raw rw = S::load_raw(row_b[grp], kt, sub);
+            #pragma unroll
+            for (int c = 0; c < C; ++c) {
+                if (sl[c] < 0) break;
+                RegQ8 q;
+                q.load(xc[c] + kt * 8, sub);
+                float pa, pb;
+                a2_parts<TY, S>(S::unpack_w(rw, grid), q, pa, pb);
+                #pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const float va = __shfl(pa, r * 8 + sub, 32), vb = __shfl(pb, r * 8 + sub, 32);
+                    if (grp == 0) acc[c][r] = TAIL == 1 ? fmaf(va, vb, acc[c][r]) : __fadd_rn(acc[c][r], __fmul_rn(va, vb));
+                }
+            }
+        }
+        const int rl = ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+        const int row = row0 + rl;
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (sl[c] < 0) break;
+            float a0[ROWS] = {acc[c][0], acc[c][1], acc[c][2], acc[c][3]};
+            const float v = mimo_reduce_rows_hi<ROWS>(a0, lane);
+            if ((lane & 7) == 0 && row < n_out) y_base[static_cast<std::size_t>(sl[c]) * n_out + row] = v;
+        }
+    }
+}
+
+template <int TY>
+void launch_ds_mmvq_ids_u2(const void* w, std::size_t eb, const std::int32_t* uexp, int n, const std::int32_t* slots, const void* x,
+                          bool xpi, float* y, int n_in, int n_out, void* stream, const void* w2, float* y2, int xg) {
+    const dim3 grid(static_cast<unsigned int>((n_out + 15) / 16), static_cast<unsigned int>(n < UnionPlan<TY>::Y ? n : UnionPlan<TY>::Y),
+                    (w2 && y2) ? 2u : 1u);
+    static const bool tail = [] {
+        const char* e = getenv("TALUS_DS_VDOWN_TAIL");
+        const bool on = e && e[0] == '1';
+        if (on) fprintf(stderr, "ds41 vdown tail: on (TALUS_DS_VDOWN_TAIL=1, routed-down tail split)\n");
+        return on;
+    }();
+    if (tail && (n_in / MimoSplit<TY>::QK) % 4 == 1)
+        ds_mmvq_ids_u2_kernel<TY, UnionPlan<TY>::LDS, 1><<<grid, dim3(128), 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const char*>(w), eb, uexp, n, slots, static_cast<const char*>(x), xpi, y, n_in, n_out,
+            static_cast<const char*>(w2), y2, xg > 0 ? xg : 1);
+    else
+        ds_mmvq_ids_u2_kernel<TY, UnionPlan<TY>::LDS, 0><<<grid, dim3(128), 0, static_cast<hipStream_t>(stream)>>>(
+            static_cast<const char*>(w), eb, uexp, n, slots, static_cast<const char*>(x), xpi, y, n_in, n_out,
+            static_cast<const char*>(w2), y2, xg > 0 ? xg : 1);
+}
+
+bool ds_mmvq_ids_union_p2(int max_ids, int ty, const void* w, std::size_t eb, const std::int32_t* ids, int n_ids, const void* x, bool xpi, float* y,
+                       int n_in, int n_out, void* stream, const void* w2, float* y2, int xg, std::int32_t* scratch, bool build_table) {
+    if (n_ids <= 0 || n_ids > max_ids || n_in % 256 != 0 || n_out <= 0 || scratch == nullptr) return false;
+    std::int32_t* uexp = scratch;
+    std::int32_t* slots = scratch + max_ids;
+    switch (ty) {
+        case 19: case 16: case 17: case 22: break;
+        default: return false;
+    }
+    if (build_table) {
+        ds_ids_union_build_p2<<<1, 256, 0, static_cast<hipStream_t>(stream)>>>(ids, n_ids, uexp, slots);
+    }
+    switch (ty) {
+        case 19: launch_ds_mmvq_ids_u2<19>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        case 16: launch_ds_mmvq_ids_u2<16>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        case 17: launch_ds_mmvq_ids_u2<17>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+        default: launch_ds_mmvq_ids_u2<22>(w, eb, uexp, n_ids, slots, x, xpi, y, n_in, n_out, stream, w2, y2, xg); break;
+    }
+    return true;
+}
+
 } // namespace strata::kernels
+
+// ds-ids: C entry for the benches (dlsym), the strata::kernels::ds_mmvq_ids contract; 0 = launched
+extern "C" int talus_ds_mmvq_ids(int ggml_type, const void* weights, std::size_t expert_bytes, const std::int32_t* ids, int n_ids,
+                                 const void* x_q8_1, bool x_per_id, float* y, int n_in, int n_out, void* stream,
+                                 const void* weights2, float* y2, int ver) {
+    return strata::kernels::ds_mmvq_ids(ggml_type, weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream,
+                                        weights2, y2, 1, ver) ? 0 : -1;
+}
+
+// verify rank 2 (TALUS_DS_VUNION, opt-in): routed experts grouped by distinct slot on the device. Arguments as
+// talus_ds_mmvq_ids_g (x_group g: slot s reads x column s / g; with x_per_id false every slot reads column 0) plus a device
+// scratch of 64 + 64 x 8 int32; plain layout only (never R4); n_ids <= 64. 0 = launched, -1 = not supported.
+extern "C" int talus_ds_mmvq_ids_u(int ggml_type, const void* weights, std::size_t expert_bytes, const std::int32_t* ids, int n_ids,
+                                   const void* x_q8_1, bool x_per_id, int x_group, float* y, int n_in, int n_out, void* stream,
+                                   const void* weights2, float* y2, std::int32_t* scratch) {
+    return strata::kernels::ds_mmvq_ids_union(ggml_type, weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, y, n_in, n_out, stream,
+                                              weights2, y2, x_group, scratch) ? 0 : -1;
+}
+
+// Wide verify union (Talus 2.0 fold of the former sidecars): talus_ds_mmvq_ids_u's contract with n_ids <= 96 / 144 and a
+// device scratch of N + N x 8 int32. _reuse skips the table build and reads the one the last call with the same ids
+// and width built on this stream. 0 = launched, -1 = not supported.
+#define TALUS_DS_UNION_WIDE(N)                                                                                          \
+    extern "C" int talus_ds_mmvq_ids_u##N(int ggml_type, const void* weights, std::size_t expert_bytes,                 \
+                                          const std::int32_t* ids, int n_ids, const void* x_q8_1, bool x_per_id,       \
+                                          int x_group, float* y, int n_in, int n_out, void* stream,                     \
+                                          const void* weights2, float* y2, std::int32_t* scratch) {                     \
+        return strata::kernels::ds_mmvq_ids_union_p2(N, ggml_type, weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, \
+                                                     y, n_in, n_out, stream, weights2, y2, x_group, scratch, true)      \
+                   ? 0 : -1;                                                                                            \
+    }                                                                                                                   \
+    extern "C" int talus_ds_mmvq_ids_u##N##_reuse(int ggml_type, const void* weights, std::size_t expert_bytes,         \
+                                                  const std::int32_t* ids, int n_ids, const void* x_q8_1,               \
+                                                  bool x_per_id, int x_group, float* y, int n_in, int n_out,            \
+                                                  void* stream, const void* weights2, float* y2,                        \
+                                                  std::int32_t* scratch) {                                              \
+        return strata::kernels::ds_mmvq_ids_union_p2(N, ggml_type, weights, expert_bytes, ids, n_ids, x_q8_1, x_per_id, \
+                                                     y, n_in, n_out, stream, weights2, y2, x_group, scratch, false)     \
+                   ? 0 : -1;                                                                                            \
+    }
+TALUS_DS_UNION_WIDE(96)
+TALUS_DS_UNION_WIDE(144)
+#undef TALUS_DS_UNION_WIDE
+
+// x_group g: slot s reads x column s / g (x_per_id), e.g. R tokens x k routed slots on R q8_1 rows (the decode-path
+// verify's gate/up); the arithmetic per slot is the 1-token call's
+extern "C" int talus_ds_mmvq_ids_g(int ggml_type, const void* weights, std::size_t expert_bytes, const std::int32_t* ids,
+                                   int n_ids, const void* x_q8_1, int x_group, float* y, int n_in, int n_out, void* stream,
+                                   const void* weights2, float* y2, int ver) {
+    if (x_group < 1) return -1;
+    return strata::kernels::ds_mmvq_ids(ggml_type, weights, expert_bytes, ids, n_ids, x_q8_1, true, y, n_in, n_out, stream,
+                                        weights2, y2, x_group, ver) ? 0 : -1;
+}
+
+// ds-ids R4: repack IQ1_S expert matrices (n_experts x n_out x n_in, plain block_iq1_s rows) into the variant-5 layout:
+// per expert, per 4-row group, per superblock kbx one 200-byte chunk {int qs[32]; uint16 qh[32]; half d[4]},
+// entry 4 sub + q = row 4 group + q, sub-block sub. Same expert_bytes. One thread per (expert, group, kbx, entry).
+__global__ void k_ds_repack_r4(const char* __restrict__ src, char* __restrict__ dst, std::size_t expert_bytes, int n_experts,
+                               int n_out, int bpr) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t per_e = static_cast<std::int64_t>(n_out / 4) * bpr * 32;
+    if (i >= per_e * n_experts) return;
+    const int e = static_cast<int>(i / per_e);
+    const std::int64_t j = i % per_e;
+    const int lane = static_cast<int>(j & 31), kbx = static_cast<int>((j >> 5) % bpr), g = static_cast<int>((j >> 5) / bpr);
+    const int q = lane & 3, sub = lane >> 2;
+    const char* b = src + e * expert_bytes + (static_cast<std::size_t>(4 * g + q) * bpr + kbx) * sizeof(block_iq1_s);
+    char* c = dst + e * expert_bytes + (static_cast<std::size_t>(g) * bpr + kbx) * 200;
+    const auto* blk = reinterpret_cast<const block_iq1_s*>(b);
+    for (int t = 0; t < 4; ++t) c[4 * lane + t] = static_cast<char>(blk->qs[4 * sub + t]);
+    const uint16_t qh = blk->qh[sub];
+    c[128 + 2 * lane] = static_cast<char>(qh & 0xff);
+    c[129 + 2 * lane] = static_cast<char>(qh >> 8);
+    if (sub == 0) {
+        const char* dp = reinterpret_cast<const char*>(&blk->d);
+        c[192 + 2 * q] = dp[0];
+        c[193 + 2 * q] = dp[1];
+    }
+}
+
+// 0 = launched; src and dst must not overlap; n_out % 4 == 0, n_in % 256 == 0
+extern "C" int talus_ds_repack_r4(const void* src, void* dst, std::size_t expert_bytes, int n_experts, int n_out, int n_in,
+                                  void* stream) {
+    if (n_out % 4 != 0 || n_in % 256 != 0 ||
+        expert_bytes < static_cast<std::size_t>(n_out) * (n_in / 256) * sizeof(block_iq1_s)) return -1;
+    const std::int64_t n = static_cast<std::int64_t>(n_out / 4) * (n_in / 256) * 32 * n_experts;
+    k_ds_repack_r4<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const char*>(src), static_cast<char*>(dst), expert_bytes, n_experts, n_out, n_in / 256);
+    return 0;
+}
+
+// inverse of k_ds_repack_r4 (the same per-thread byte map, read and write swapped): R4 experts back to ggml IQ1_S rows,
+// for the prefill MMQ tiles that read the plain layout
+__global__ void k_ds_unpack_r4(const char* __restrict__ src, char* __restrict__ dst, std::size_t expert_bytes, int n_experts,
+                               int n_out, int bpr) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t per_e = static_cast<std::int64_t>(n_out / 4) * bpr * 32;
+    if (i >= per_e * n_experts) return;
+    const int e = static_cast<int>(i / per_e);
+    const std::int64_t j = i % per_e;
+    const int lane = static_cast<int>(j & 31), kbx = static_cast<int>((j >> 5) % bpr), g = static_cast<int>((j >> 5) / bpr);
+    const int q = lane & 3, sub = lane >> 2;
+    char* b = dst + e * expert_bytes + (static_cast<std::size_t>(4 * g + q) * bpr + kbx) * sizeof(block_iq1_s);
+    const char* c = src + e * expert_bytes + (static_cast<std::size_t>(g) * bpr + kbx) * 200;
+    auto* blk = reinterpret_cast<block_iq1_s*>(b);
+    for (int t = 0; t < 4; ++t) blk->qs[4 * sub + t] = static_cast<std::uint8_t>(c[4 * lane + t]);
+    blk->qh[sub] = static_cast<uint16_t>(static_cast<std::uint8_t>(c[128 + 2 * lane]) |
+                                         (static_cast<std::uint8_t>(c[129 + 2 * lane]) << 8));
+    if (sub == 0) {
+        char* dp = reinterpret_cast<char*>(&blk->d);
+        dp[0] = c[192 + 2 * q];
+        dp[1] = c[193 + 2 * q];
+    }
+}
+
+// 0 = launched; src and dst must not overlap; n_out % 4 == 0, n_in % 256 == 0
+extern "C" int talus_ds_unpack_r4(const void* src, void* dst, std::size_t expert_bytes, int n_experts, int n_out, int n_in,
+                                  void* stream) {
+    if (n_out % 4 != 0 || n_in % 256 != 0 ||
+        expert_bytes < static_cast<std::size_t>(n_out) * (n_in / 256) * sizeof(block_iq1_s)) return -1;
+    const std::int64_t n = static_cast<std::int64_t>(n_out / 4) * (n_in / 256) * 32 * n_experts;
+    k_ds_unpack_r4<<<static_cast<unsigned int>((n + 255) / 256), 256, 0, static_cast<hipStream_t>(stream)>>>(
+        static_cast<const char*>(src), static_cast<char*>(dst), expert_bytes, n_experts, n_out, n_in / 256);
+    return 0;
+}

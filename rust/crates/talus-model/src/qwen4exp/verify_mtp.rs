@@ -802,6 +802,32 @@ pub fn penalty_rows(tail: &[i32], window: &[i32], t_rows: usize, h: usize, out: 
     }
 }
 
+#[cfg(feature = "qwen4_35b")]
+/// STRATA_SPEC_CUM=R,S (opt-in, drafter track): the cumulative draft-depth rule for sampled requests - see
+/// include/strata/core/spec_prob.hpp `spec_cum` (the C++ draft loop's twin).  `(R, S)` when set and valid.
+fn spec_cum() -> Option<(f32, f32)> {
+    static C: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        let v = std::env::var("STRATA_SPEC_CUM").ok()?;
+        let parsed = v.trim().split_once(',').and_then(|(a, b)| {
+            let (a, b) = (a.trim().parse::<f32>().ok()?, b.trim().parse::<f32>().ok()?);
+            (a > 0.0 && a <= 1.0 && b > 0.0 && b <= 1.0).then_some((a, b))
+        });
+        match parsed {
+            Some((a, b)) => eprintln!(
+                "qwen4exp: cumulative draft-depth rule on (STRATA_SPEC_CUM={a},{b}): rows while C_j >= {a}, steps while C_j >= {b}"
+            ),
+            None if !v.trim().is_empty() => eprintln!(
+                "qwen4exp: WARNING: STRATA_SPEC_CUM='{v}' is not R,S with 0 < R,S <= 1 - the cumulative draft-depth rule is OFF"
+            ),
+            None => {}
+        }
+        parsed
+    })
+}
+#[cfg(feature = "qwen4_35b")]
+/// the window gate's value for a dropped row under STRATA_SPEC_CUM (kSpecCumDrop)
+const SPEC_CUM_DROP: f32 = 1e-6;
 /// `coupled_hist_len`: min(penalty_last_n, cap), 0 when penalties are off.
 pub fn coupled_hist_len(penalty_last_n: i32, cap: i32) -> i32 {
     if penalty_last_n <= 0 {
@@ -2823,6 +2849,29 @@ impl RustMtp {
             self.wait_out(0);
             drafts[0] = std::ptr::read_volatile(v.h_out);
             let mut pj = std::ptr::read_volatile(v.h_prob);
+            #[cfg(feature = "qwen4_35b")]
+            // STRATA_SPEC_CUM (sampled requests; include/strata/core/spec_prob.hpp): pj becomes the step test's
+            // operand (the running product C_j against S, scaled onto min_p) and probs[] the window gate's
+            let cum = spec_cum().filter(|_| self.prob() && min_p > 0.0);
+            #[cfg(feature = "qwen4_35b")]
+            let (mut cprod, mut rows_on) = (1.0f32, true);
+            #[cfg(feature = "qwen4_35b")]
+            let mut cum_gate = |c: f32, j: usize, pr: Option<&mut [f32]>| -> f32 {
+                let (row, step) = cum.unwrap();
+                cprod *= c;
+                rows_on = rows_on && cprod >= row;
+                if let Some(pr) = pr {
+                    pr[j] = if rows_on { 1.0 } else { SPEC_CUM_DROP };
+                }
+                if cprod >= step { min_p } else { 0.0 }
+            };
+            #[cfg(feature = "qwen4_35b")]
+            if cum.is_some() {
+                pj = cum_gate(pj, 0, probs.as_deref_mut());
+            } else if let Some(pr) = probs.as_deref_mut() {
+                pr[0] = pj;
+            }
+            #[cfg(not(feature = "qwen4_35b"))]
             if let Some(pr) = probs.as_deref_mut() {
                 pr[0] = pj;
             }
@@ -2841,6 +2890,13 @@ impl RustMtp {
                 self.wait_out(j);
                 drafts[j] = std::ptr::read_volatile(v.h_out.add(j));
                 pj = std::ptr::read_volatile(v.h_prob.add(j));
+                #[cfg(feature = "qwen4_35b")]
+                if cum.is_some() {
+                    pj = cum_gate(pj, j, probs.as_deref_mut());
+                } else if let Some(pr) = probs.as_deref_mut() {
+                    pr[j] = pj;
+                }
+                #[cfg(not(feature = "qwen4_35b"))]
                 if let Some(pr) = probs.as_deref_mut() {
                     pr[j] = pj;
                 }

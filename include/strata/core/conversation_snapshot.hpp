@@ -25,6 +25,13 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
                               int64_t upto, bool include_index, std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+// Direct async device-to-device copy between two same-device resident QsaState pools (zero host bounce).
+// Falls back to host save+restore if either state uses host-streamed/ring KV (kv_mode != 0).
+// Caller synchronizes `stream` (or device) after queuing all layers.
+bool conversation_kv_copy_d2d(const QsaState& from, const QsaState& to, const ModelGeometry& g,
+                              int64_t upto, bool include_index, void* stream, std::string& error);
+#endif  // T21-U50
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.
@@ -43,6 +50,12 @@ bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, i
 bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
                                       const QsaState& draft, uint64_t max_tokens, uint64_t max_checkpoints,
                                       std::string& error);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// The same with `draft == nullptr`: no draft layer in the file (an engine without the MTP drafter, e.g. DFlash2).
+bool conversation_session_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,
+                                      const QsaState* draft, uint64_t max_tokens, uint64_t max_checkpoints,
+                                      std::string& error);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 struct ConversationStateSizes {
     size_t gdn = 0, ple = 0, tail = 0, dead = 0, block_pos = 0;
@@ -60,6 +73,31 @@ bool conversation_checkpoint_save(ConversationCheckpoint& checkpoint, const Sess
                                   const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+// Direct async device-to-device copy of GDN, PLE history, and QSA indexer state between two same-device sessions.
+// Caller synchronizes `stream` (or device) after queuing.
+bool conversation_state_copy_d2d(const SessionState& from, SessionState& to, const ModelGeometry& g,
+                                 const std::vector<int32_t>& ids, void* stream, std::string& error);
+#endif  // T21-U50
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-prefill: a checkpoint's running state taken without waiting for the device-to-host copies. `snapshot` copies the
+/// state the save would read into a device staging buffer (device-to-device on `stream`, which it then synchronizes:
+/// about a millisecond) and starts the copy to pinned host memory on a side stream; `from_snap` waits for that copy and
+/// fills the checkpoint's gdn / ple / tails / dead / block_pos exactly as conversation_checkpoint_save would (same
+/// bytes, same layout; ids and images stay the caller's). The buffers are kept for the next snapshot.
+struct CheckpointSnap {
+    void* dev = nullptr;
+    void* host = nullptr;
+    size_t cap = 0, bytes = 0, layers = 0;
+    ConversationStateSizes z;
+    void* copy_stream = nullptr;
+    void* done = nullptr;
+    bool pending = false;
+};
+bool conversation_checkpoint_snapshot(CheckpointSnap& snap, const SessionState& session, const ModelGeometry& g,
+                                      size_t tokens, void* stream, std::string& error);
+bool conversation_checkpoint_from_snap(ConversationCheckpoint& checkpoint, CheckpointSnap& snap, std::string& error);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 struct ConversationView {
     const std::vector<int32_t>& ids;
@@ -87,6 +125,12 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& session,
                                    const ModelGeometry& g, const QsaState& draft, std::string& error);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// The same with `draft == nullptr`: sources for the session's own QSA layers only (no draft layer).
+bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
+                                   const ConversationView& view, const SessionState& session,
+                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
 enum class ConversationRestore { restored, invalid, transfer_failed };

@@ -167,6 +167,14 @@ def allowed_numbers(values):
 
 def resolve(values, scope, key, engine):
     """placeholder -> text. Returns (text, known) where known is False for a placeholder outside the documented grammar"""
+    # values["pending"] {"meas:KEY" | "MODEL:KEY[:ENGINE]": reason}: a figure that must be re-measured before release. It
+    # resolves like an unknown placeholder, so fill, trace and the published-docs check fail on it (never "pending" text).
+    pend = (values or {}).get("pending") or {}
+    if key is not None:
+        pk = f"{scope}:{key}" + (f":{engine}" if engine else "")
+        if pk in pend:
+            print(f"check_claims: PENDING re-measure {pk}: {pend[pk]}", file=sys.stderr)
+            return PENDING, False
     if key is None:                      # one-part form, e.g. {{rel:rocm_version}}
         if scope not in ALIASES:
             return PENDING, False

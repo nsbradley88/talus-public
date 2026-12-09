@@ -2,6 +2,10 @@
 #include "strata/core/batch_rows.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/core/geometry.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "strata/core/host_graph_launch.hpp"
 #endif
@@ -22,6 +26,10 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/kernels/router_top10.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -179,6 +187,16 @@ inline bool g_qfuse_hc() {
     return false;
 #endif
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse STRATA_VERIFY_NOPICK=1 (opt-in): sampled windows skip the in-graph greedy pick (Verifier::run)
+// q4-vfuse STRATA_VERIFY_EARLY_SAMPLE=1 (opt-in): a sampled window's host-side sampling is enqueued right after the
+// host's flag loop, before the window's sync (one sync instead of two; the copies staged through pinned memory)
+inline bool g_early_sample() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_EARLY_SAMPLE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+// q4-vfuse STRATA_HC_TOUCH=1 (opt-in): the FFN-side hyper-connection read's up kernel loads this layer's router weights
+// into the cache while it runs (loads only; the router GEMV right after it reads them warm)
+inline bool g_hc_touch() { static const bool on = [] { const char* v = std::getenv("STRATA_HC_TOUCH"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+inline bool g_verify_nopick() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_NOPICK"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
+#endif
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
@@ -230,6 +248,15 @@ bool sh_stream_on() {
 // A one-token window always keeps its token, so its graph advances the sequence state itself (the GDN conv history
 // and recurrence state) and Verifier::commit launches no commit graph after it (eddoursul's fork, F7).  CUDA only:
 // HIP keeps the commit graph after every window (STRATA_ONE_TOKEN_COMMIT=0 does too).
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-mtp: STRATA_ROUTE_WINDOW=1 routes a multi-token window of a non-512x10 router shape (Qwen4-35B 256 x 8) with
+// moe_route_window (one projection + one top-k) instead of the per-token calls (opt-in until gated)
+bool route_window_other_shape() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ROUTE_WINDOW"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 // The head's hyper-connection read for the window's tokens in one launch set (CUDA; HIP keeps gr_read per token;
 // STRATA_HEAD_MIX_MULTI=0 does too): bitwise the same sums.
 bool head_mix_multi_enabled() {
@@ -300,6 +327,18 @@ bool fuse_hits_on() {
 #endif
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse2 (Qwen4 build only, each opt-in with =1, bitwise the launches they replace; src/kernels/vfuse2_check.cpp):
+//   STRATA_Q4_KVB  a window's f16 K/V cells in one launch per layer (kv_append_steps) instead of one per token
+//   STRATA_Q4_FOLD the commit's GDN state replay moved into the next window's GDN step (item 7; Verifier::fold_on)
+bool q4_vf2_env(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+bool q4_kvb() { static const bool on = q4_vf2_env("STRATA_Q4_KVB"); return on; }
+bool q4_fold() { static const bool on = q4_vf2_env("STRATA_Q4_FOLD"); return on; }
+
+#endif
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -510,6 +549,11 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    for (auto& e : exec_np_)
+        if (e) cudaGraphExecDestroy(e);
+    if (h_spec_pin_) cudaFreeHost(h_spec_pin_);
+#endif
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -612,7 +656,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) ||
+        ss.k != (int) strata::core::kCompiledGeometry.n_expert_used || g.ssm_state_size != 128 ||
+#else
     if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -720,6 +769,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         arg_scratch_ = b.take<uint8_t>(strata::kernels::argmax_rows_scratch_bytes((int) T));
         one_ = b.take<int32_t>(4);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (q4_fold()) {   // q4-vfuse2 item 7: the carry (zeroed with the arena: carry_n_ = 0)
+            carry_h_ = b.take<float>(nG * T * C); carry_g_ = b.take<float>(nG * T * HV); carry_b_ = b.take<float>(nG * T * HV);
+            carry_n_ = b.take<int32_t>(4);
+        }
+#endif
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
     };
@@ -885,9 +940,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     const int64_t IQ = g.idx_q_heads, ID = g.idx_key_dim, NE = g.n_expert, MT = max_t_;
     const QsaShapes s = shapes_of(g);
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     // a window wider than kVerifyMaxTBase needs the native expert layout (the S-form grouped kernels hold at
     // most kVerifyMaxTBase entries per group) and is not a batch window
     if (T > kVerifyMaxTBase && (batch_rec_ || !strata::kernels::cpu::expert_layout().native)) {
+#else   // T21-U50
+    // rd-draft / T21-U50: a window wider than kVerifyMaxTBase needs the native expert layout (the S-form grouped
+    // kernels hold at most kVerifyMaxTBase entries per group); batch windows support up to kVerifyMaxTCopy16 (16 rows).
+    if (T > kVerifyMaxTBase && ((batch_rec_ && T > kVerifyMaxTCopy16) || !strata::kernels::cpu::expert_layout().native)) {
+#endif  // T21-U50
         err = "verify: a window of more than " + std::to_string(kVerifyMaxTBase) + " tokens needs the native expert layout";
         return false;
     }
@@ -1125,11 +1186,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (half == 0) a.q8_mixed = xq_ + (size_t) (t - tb) * (N / 32) * 36;
                     else if (strata::kernels::cpu::expert_layout().native) a.q8_mixed = nat_xq_ + (size_t) t * (N / 32) * 36;
                 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (half == 1 && t == tb && g_hc_touch()) {   // STRATA_HC_TOUCH (C): the router next, warm
+                    const WeightRef* wr = v.get("ffn_gate_inp.weight");
+                    if (wr != nullptr && wr->data != nullptr) { a.touch_up = wr->data; a.touch_up_bytes = (int64_t) wr->bytes; }
+                }
+#endif
             }
             return fused_gr_read_multi_wide(fa, n, xn_ + (size_t) tb * HC * N, HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                    (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (STRATA_QFUSE)
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (dflash_taps_on_ && !batch_rec_) {
+            for (int ds = 0; ds < 5; ++ds) {
+                if (dflash_tap_layers_[ds] == (int) l && dflash_taps_[ds] != nullptr) {
+                    cudaMemcpyAsync(dflash_taps_[ds] + (size_t) tb * (size_t) N,
+                                    mixed_ + (size_t) tb * (size_t) N,
+                                    (size_t) n * (size_t) N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs);
+                }
+            }
+        }
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("STRATA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -1219,23 +1298,51 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (batch_rec_) {   // each slot's recurrence over its own proposed-token group
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                    const size_t q8_row = strata::kernels::native_q8_1_bytes((int) ZV, 1);
+#endif  // T21-U50
                     for (int t = tb; t < te;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
                         float* stx = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+                        void* xq_dst = g_qfuse() ? (void*) (xq_ + (size_t) (first - tb) * q8_row) : nullptr;
+#endif  // T21-U50
                         gdn_step_norm_multi(stx, hb + (size_t) first * C, (int) C, gate + (size_t) first * HV,
                                             beta + (size_t) first * HV, z_ + (size_t) first * ZV,
                                             (const float*) wnm->data, EPS, y_ + (size_t) first * ZV,
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                                             (int) HK, (int) HV, t - first, nullptr, cs, 0);
+#else   // T21-U50
+                                            (int) HK, (int) HV, t - first, nullptr, cs, 0, xq_dst);
+#endif  // T21-U50
                     }
                 } else
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                if (fold_on() && tb == 0) {   // q4-vfuse2 item 7: the previous commit's carry first (device-driven: *carry_n_)
+                    const float* ch = carry_h_ + (size_t) gi * MT * C;
+                    const float* cg = carry_g_ + (size_t) gi * MT * HV;
+                    const float* cb = carry_b_ + (size_t) gi * MT * HV;
+                    if (!gdn_step_fold(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK, (int) HV,
+                                       te, cs, tb, g_qfuse() ? (void*) xq_ : nullptr, ch, cg, cb, carry_n_)) {
+                        gdn_carry_replay(state, ch, (int) C, cg, cb, (int) HK, (int) HV, (int) MT, carry_n_, cs);
+                        gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                            (int) HV, te, nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                    }
+                } else
+#endif
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                 // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
                 // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
                 if (!g_qfuse() || batch_rec_) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
+#else   // T21-U50
+                // STRATA_QFUSE: fused inside gdn_step_norm_multi for both solo and batch windows.
+                if (!g_qfuse()) native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
+#endif  // T21-U50
                 il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
             } else {
@@ -1340,6 +1447,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else if (st.kv_int8)
                         kv_append_q8_steps(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_b, kStepCount,
                                            kc_b, vc_b, (int) (NKV * HD), n, s, cs, &st.host);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+                    else if (q4_kvb())   // q4-vfuse2 A2: the window's cells in one launch
+                        kv_append_steps(st.k_pool, st.v_pool, st.page_table, step_b, kStepCount, kc_b, vc_b,
+                                        (int) (NKV * HD), n, s, cs, &st.host);
+#endif
                     else
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
@@ -1510,9 +1622,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(STRATA_HIP_GFX906)
         } else if (dec_batch) {
+#elif defined(STRATA_GEOMETRY_QWEN4_35B)
+        } else if (dec_batch && n > 1 && route_window_other_shape() && !(NE == 512 && K == 10)) {
+            // q4-mtp: the same generic window router for shapes the native 512 x 10 one does not take (Qwen4-35B:
+            // 256 x 8): one multi-column router projection + one top-k for the window, bitwise the per-token calls
+            // (route_window_parity).  STRATA_ROUTE_WINDOW=1 (opt-in until gated).
+#endif
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_GEOMETRY_QWEN4_35B)
             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
             // multi-column BF16 projection and one top-k, bitwise the per-token calls (route_window_parity); ~3 ms
             // of a ~55 ms verify window on 2x MI50.  STRATA_ROUTE_PER_TOKEN=1: the per-token calls.
+#if !defined(STRATA_HIP_GFX906)
+            // q4-mtp, STRATA_LFUSE=1 (+ STRATA_LFUSE_GATE, default on): the shared expert's gate row rides in the router
+            // projection's launch (bf16_gemv_fp32_mmvf_multi_aux: every output bitwise the single-row calls, which is what
+            // the one-token window's moe_route runs when the BF16 projections are native), then one top-k
+            if (w_sgi != nullptr && w_router != nullptr && layer_native_bf16()) {
+                try {
+                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                             logits_ + tb * NE, NE, N, NE, n,
+                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (sg_ready) router_top10(logits_ + tb * NE, n, (int) NE, (int) K, ids_ + tb * K, w_ + tb * K, cs);
+                } catch (const std::exception& e) { err = "verify router (aux): " + std::string(e.what()); return false; }
+            }
+            if (!sg_ready)
+#endif
             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
                                   cs, err))
                 return false;
@@ -1846,6 +1979,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (rec_nopick_) {   // STRATA_VERIFY_NOPICK: the host-side sampler writes m_out_ for this window (run())
+        } else
+#endif
         if (argmax_rows_wanted()) {   // sm_80 to sm_89: the pick over many blocks a row (bitwise the one-block kernel's)
             argmax_rows(head_logits_, T, (int) n_vocab_, arg_scratch_, m_out_, cs);
         } else {
@@ -1907,7 +2044,11 @@ void Verifier::refresh_ar() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    cudaGraphExec_t& exec_t = rec_nopick_ ? exec_np_[T] : ar_off_ ? exec_nr_[T] : exec_[T];
+#else
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
+#endif
     if (exec_t != nullptr) return true;
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
@@ -2093,6 +2234,20 @@ bool Verifier::capture_commit(std::string& err) {
                     MT * C, h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
                     beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads, (int) HV, (int) MT,
                     (int) n_gdn, commit_, cs_);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+            // q4-vfuse2 item 7 (STRATA_Q4_FOLD): no state replay here - every layer's conv history (one launch) and the kept
+            // rows' carry for the next window's GDN step (one launch, carry_n_ = n_keep on the device)
+            if (!gdn_batched && norms_ok && n_gdn > 0 && fold_on()) {
+                gdn_conv_commit_layers(ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                                       (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                                       qkv_L_ + (size_t) gdn_index * MT * C, MT * C, (int) C, (int) n_gdn, commit_, cs_);
+                gdn_carry_copy(h_L_ + (size_t) gdn_index * MT * C, MT * C, gate_L_ + (size_t) gdn_index * MT * HV,
+                               beta_L_ + (size_t) gdn_index * MT * HV, MT * HV, carry_h_ + (size_t) gdn_index * MT * C,
+                               carry_g_ + (size_t) gdn_index * MT * HV, carry_b_ + (size_t) gdn_index * MT * HV, (int) C,
+                               (int) HV, (int) MT, (int) n_gdn, commit_, carry_n_, cs_);
+                gdn_batched = true;
+            }
+#endif
         }
         // the QSA layers' tail restore + indexer append, one launch for all of them (one block per layer)
         bool qsa_batched = false;
@@ -2301,7 +2456,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // STRATA_VERIFY_NOPICK: a window the host samples below (the same condition) runs the graph without the greedy pick
+    // (its m_out_ was overwritten before anything read it); the variant is captured on the first such window per T
+    const bool nopick = g_verify_nopick() && !ar_off_ && last_stage() && head_sampling_ &&
+                        ((!sampling_.greedy && sampling_.temperature > 0.0f) || hist_d_ != nullptr ||
+                         sampling_.logit_bias != nullptr);
+    rec_nopick_ = nopick;
+    const bool cap_ok = capture(T, err);
+    rec_nopick_ = false;
+    if (!cap_ok || !capture_commit(err)) return false;
+#else
     if (!capture(T, err) || !capture_commit(err)) return false;
+#endif
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     if (!staged_) stage_inputs(T, tokens, pos0);
@@ -2336,10 +2503,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                            [this] { (void) release_gpu_waits(5000); });
     const cudaError_t le = launch.status();
 #else
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const cudaError_t le = cudaGraphLaunch(nopick ? exec_np_[T] : ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+#else
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+#endif
 #endif
     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (fold_on() && carry_state_ == 1) carry_state_ = 2;   // q4-vfuse2 item 7: this window replayed the carry
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     (void) launch.query();
 #else
@@ -2469,6 +2643,53 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
 #endif
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // STRATA_VERIFY_EARLY_SAMPLE: the sampled pick below, enqueued now behind the graph (the graph no longer waits on the
+    // host), with the same parameters and inputs; the window's one sync then covers it. An error found after the sync
+    // returns before anything reads h_out_, as before.
+    bool early_sampled = false;
+    {
+        const bool samp = !sampling_.greedy && sampling_.temperature > 0.0f;
+        if (g_early_sample() && last_stage() && head_sampling_ && (samp || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+            const size_t pin_n = (size_t) kVerifyMaxT * (1 + strata::core::kSpecQStride);
+            if (h_spec_pin_ == nullptr && cudaHostAlloc((void**) &h_spec_pin_, pin_n * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                h_spec_pin_ = nullptr;
+            }
+            SamplerParams sp = sampling_;
+            sp.counter = (uint64_t) pos0;
+            bool judged = false;
+            if (samp && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT && h_spec_pin_ != nullptr) {
+                if (d_spec_ == nullptr &&
+                    cudaMalloc((void**) &d_spec_, pin_n * sizeof(int32_t)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    d_spec_ = nullptr;
+                }
+                if (d_spec_ != nullptr) {
+                    const int nq = std::min(spec_nq_, T - 1);
+                    int32_t* d_q = d_spec_ + kVerifyMaxT;
+                    std::memcpy(h_spec_pin_, tokens + 1, (size_t) (T - 1) * sizeof(int32_t));
+                    std::memcpy(h_spec_pin_ + kVerifyMaxT, spec_q_, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t));
+                    if (cudaMemcpyAsync(d_spec_, h_spec_pin_, (size_t) (T - 1) * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) ==
+                            cudaSuccess &&
+                        cudaMemcpyAsync(d_q, h_spec_pin_ + kVerifyMaxT, (size_t) nq * strata::core::kSpecQStride * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, cs_) == cudaSuccess)
+                        judged = sample_tokens_spec(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, d_spec_, d_q, nq,
+                                                    m_out_, cs_);
+                }
+            }
+            if (samp && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT && h_spec_pin_ == nullptr) {
+                // (no pinned staging: leave this window to the path after the sync, unchanged)
+            } else {
+                spec_q_ = nullptr;
+                spec_nq_ = 0;
+                if (judged) ++spec_windows;
+                else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+                early_sampled = true;
+            }
+        }
+    }
+#endif
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -2494,7 +2715,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (!early_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+#else
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+#endif
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
@@ -2694,6 +2919,52 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
 
 namespace { bool g_commit_async = false; }
 void Verifier::set_commit_async(bool on) { g_commit_async = on && std::getenv("STRATA_COMMIT_SYNC") == nullptr; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// q4-vfuse2 item 7: the fold needs the split GDN step, one asynchronous single-device verifier owning its commit (not the
+// qwen4exp-p4 host, batch slots, a layer split / pipelined stages or the one-token self-commit). Fixed for the process, so
+// every lazily captured window / commit graph carries the same GDN code; the carry itself is read on the device.
+bool Verifier::fold_on() const {
+    static const bool split = [] { const char* v = std::getenv("STRATA_GDN_SPLIT"); return v && v[0] == '1'; }();
+    return q4_fold() && split && carry_h_ != nullptr && carry_n_ != nullptr && g_commit_async && next_ == nullptr &&
+           slots_.empty() && !one_token_self_commit() && g_qwen4exp_p4_verify_ops.commit == nullptr;
+}
+
+// wait_commit's flush: a pending carry (a commit no window has consumed) is replayed into the state for every GDN layer (the
+// commit's own replay arithmetic), and the carry count is cleared - also after a window consumed it without a commit
+// (cancel / error) - so the state anything outside the verify stream reads is the committed state, bitwise.
+bool Verifier::flush_carry(std::string& err) {
+    if (carry_state_ == 0 || carry_n_ == nullptr) return true;
+    using namespace strata::kernels;
+    const OnDevice on_device(device_);
+    const ModelGeometry& g = *g_;
+    SessionState& ss = *ss_;
+    const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, MT = max_t_;
+    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    if (carry_state_ == 1) {
+        int64_t gdn_index = 0, n_gdn = 0;
+        for (int64_t l = 0; l < lb_; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
+        for (int64_t l = lb_; l < le_; ++l) if (!is_qsa_layer(g, l)) ++n_gdn;
+        try {
+            if (n_gdn > 0)
+                gdn_carry_replay_layers(ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats, (int64_t) gdn_floats,
+                                        carry_h_ + (size_t) gdn_index * MT * C, MT * C, carry_g_ + (size_t) gdn_index * MT * HV,
+                                        carry_b_ + (size_t) gdn_index * MT * HV, MT * HV, (int) C, (int) g.ssm_k_heads,
+                                        (int) HV, (int) MT, (int) n_gdn, carry_n_, cs_);
+        } catch (const std::exception& e) {
+            err = std::string("verify: carry flush: ") + e.what();
+            return false;
+        }
+    }
+    if (cudaMemsetAsync(carry_n_, 0, 4, cs_) != cudaSuccess || cudaEventRecord(commit_done_, cs_) != cudaSuccess) {
+        err = std::string("verify: carry flush: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    commit_pending_ = true;
+    carry_state_ = 0;
+    return true;
+}
+#endif
 
 bool Verifier::commit(int n_keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
@@ -2741,6 +3012,9 @@ bool Verifier::commit(int n_keep, std::string& err) {
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
         if (ct.on) { cudaEventRecord(ct.e, cs_); ct.pending = true; }
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        if (fold_on()) carry_state_ = 1;   // q4-vfuse2 item 7: the next window (or wait_commit) replays it
+#endif
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
@@ -2776,6 +3050,9 @@ bool Verifier::wait_commit(std::string& err) {
             return rc > 0;
         }
     }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (!flush_carry(err)) return false;   // q4-vfuse2 item 7: the committed state before anything else reads it
+#endif
     if (commit_pending_) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
@@ -3013,6 +3290,12 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+    if (!wait_commit(err)) return false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (!flush_carry(err)) return false;
+#endif
+#endif  // T21-U50
     const ModelGeometry& g = *g_;
     for (int t = 0; t < S; ++t)
         if (pos[t] < 0 || pos[t] + 1 > slots_[(size_t) rows[t]]->max_cells) {
@@ -3213,8 +3496,21 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+#else   // T21-U50
+    if (g_commit_async && next_ == nullptr) {
+        // Async batch commit: overlaps commit_bm_ on cs_ with per-slot MTP drafting on slot_mtp[b]->stream().
+        // The next run_slot_rows() launches on cs_ (implicit stream ordering); copy_to_slot/copy_from_slot call wait_commit().
+        const cudaError_t re = cudaEventRecord(commit_done_, cs_);
+        if (re != cudaSuccess) { err = std::string("verify: batch commit event: ") + cudaGetErrorString(re); return false; }
+        commit_pending_ = true;
+    } else {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+    }
+#endif  // T21-U50
     if (ple_stage())
         for (int t = 0; t < S;) {
             const int first = t;

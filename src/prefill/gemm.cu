@@ -15,6 +15,10 @@
 
 #include <algorithm>
 #include <atomic>
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include <string>
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 // The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
@@ -37,6 +41,10 @@
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
 #include <atomic>
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include <string>
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include <hip/hip_runtime_api.h>
 #include <hipblaslt/hipblaslt.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
@@ -260,6 +268,14 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     HipLtCachedAlgo resolved;
     const bool verbose = std::getenv("STRATA_HIPBLASLT_VERBOSE") != nullptr;
     const auto* row = state.table.closest(type, n, k, ldy, t);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    if (verbose) {   // q4-prefill: every distinct shape once (the tuning list for a new model's GEMMs)
+        std::fprintf(stderr, "prefill gemm: shape dtype=%s T=%d N=%d K=%d ldy=%d table=%s\n",
+                     type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy,
+                     row ? std::to_string(row->solution_id).c_str() : "none");
+    }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     if (!row) {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d\n",

@@ -71,6 +71,7 @@ other fields come from the block):
 | GLM-5.3-Flash | 0.8 | 0.95 | 40 | 0.05 |
 | MiMo-V2.6-Flash | 1.0 | 1.0 | 20 | 0 |
 | Laguna-S-2.1 | 1.0 | 1.0 | 20 | 0 |
+| Qwen4-35B-A3B | 1.0 | 0.95 | 20 | 0 |
 
 Qwen3.8-27B's block changed in v0.1.2: v0.1.1 shipped top_k 20 / min_p 0, which differed from what its figures were
 measured with. A run config without a `sampling` block gets talus-server's built-in defaults for the missing fields:
@@ -124,7 +125,7 @@ the sampled text differs; we keep it off by default.
 | Default | Kill switch | Notes |
 |---|---|---|
 | Prompt flash attention | `TALUS_PF_FA=0` | Rounds differently from the legacy prompt attention (checked with the KLD gate before it became the default). `STRATA_FATTN=0` turns off every flash-attention prompt path. |
-| Int8 KV copy for decode and verify attention (from v0.1.3; `UD-IQ4_XS` and the other quantized 27B files; BF16 / F16 weights: opt-in `TALUS_Q27_KV8=1`) | `TALUS_Q27_KV8=0` | Decode and verify attention read an int8 copy of the KV cache through a reader that issues a tile's key loads together. The f16 cache stays for prompts, so the copy adds memory (see **Memory**). Decode at 32K 0.0 % on the desktop (v0.1.3 release candidate vs v0.1.2, same session); served time per verify round -6.4 % at 32K and -9.7 % at 64K (desktop, the change's development build). Greedy text differs slightly from v0.1.2 (attention reads rounded keys and values); the release KLD, needle and agentic smoke test gates pass (RESULTS). With `TALUS_Q27_KV8=0` the greedy output equals v0.1.2's. |
+| Int8 KV copy for decode and verify attention (from v0.1.3; `UD-IQ4_XS` and the other quantized 27B files; BF16 / F16 weights: opt-in `TALUS_Q27_KV8=1`) | `TALUS_Q27_KV8=0` | Decode and verify attention read an int8 copy of the KV cache through a reader that issues a tile's key loads together. The f16 cache stays for prompts, so the copy adds memory (see **Memory**). Decode at 32K +0.3 % on the desktop (v0.1.3 release candidate vs v0.1.2, same session); served time per verify round -6.4 % at 32K and -9.7 % at 64K (desktop, the change's development build). Greedy text differs slightly from v0.1.2 (attention reads rounded keys and values); the release KLD, needle and agentic smoke test gates pass (RESULTS). With `TALUS_Q27_KV8=0` the greedy output equals v0.1.2's. |
 
 **Exact defaults (kill switches)**
 
@@ -195,8 +196,8 @@ the tiles read the GGUF rows, somewhat slower. One log line says which and why (
 copies of 387 matrices, 12.0 GiB (auto: they fit with the reserve; ...)`). From v0.1.3 the int8 KV copy for decode and
 verify attention adds 35 KiB per token beside the f16 cache: 2.19 GiB at 64K and
 8.77 GiB at 256K (`TALUS_Q27_KV8=0` frees it); the automatic context counts it. Lowest `MemAvailable`
-in the v0.1.9 release run on our desktop: 31 GiB at the shipped 256K context
-(31 GiB for v0.1.8 in the same session).
+in the 2.0 release run on our desktop: 32 GiB at the shipped 256K context
+(32 GiB for v0.1.9 in the same session).
 
 **Context by machine.** Without `--max-context` the engine takes the largest of 256K, 128K and 64K whose KV cache fits
 beside the weights, the int8 prompt weights and a 3 GiB reserve, keeping 8 GiB of `MemAvailable` free, and logs one
@@ -317,15 +318,22 @@ HC-down default above). The table is in `src/core/arch_defaults.cpp`; each entry
 `TALUS_COPY=0` turns off long prompt copies (in every engine). The turn-checkpoint GDN buffer pool omits unused `conv_state` staging to save host/device memory.
 From v0.1.3 each MTP window picks its draft depth from a measured cost per verify width, keeping the depth with the most
 expected tokens per millisecond, instead of fixed confidence thresholds (`TALUS_FN_COSTDEPTH=0` restores the
-thresholds). Verification is unchanged, so output stays exact; chat −1.0 % on the desktop
+thresholds). Verification is unchanged, so output stays exact; chat +0.2 % on the desktop
 (v0.1.3 release candidate vs v0.1.2, same session).
 
 **Memory.** Weights about 88 GB (`UD-IQ4_XS`), read through the expert cache (`--expert-cache` in MiB) and a resident budget
-(`--resident-budget-gib`). Unsloth's `UD-Q4_K_XL` GGUF (the file we measured is at the [pinned commit](#pinned-model-files)) also runs when packed with `tools/iq_pack.py`: its larger `K`-quant experts use more memory and increase expert-cache traffic on long prompts and long-context decode, while reading slightly faster on short cold prompts. Lowest `MemAvailable` in the v0.1.3 release run on our desktop: 42 GiB.
+(`--resident-budget-gib`). Unsloth's `UD-Q4_K_XL` GGUF (the file we measured is at the [pinned commit](#pinned-model-files)) also runs when packed with `tools/iq_pack.py`: its larger `K`-quant experts use more memory and increase expert-cache traffic on long prompts and long-context decode, while reading slightly faster on short cold prompts. Lowest `MemAvailable` in the v0.1.3 release run on our desktop: 44 GiB.
 
 ## GLM-5.3-Flash
 
 Mixture-of-experts model with MLA (latent) attention and KDA layers. Engine `glm`.
+
+**Memory:** GLM-5.3-Flash is the largest of the models that stay fully in memory. On a 128 GB machine it leaves the
+least free memory of all of them, close to the floor Talus keeps free (MemAvailable about 9 GiB while it runs, the same
+in 2.0 as in v0.1.9 on both our desktop and our laptop). Close other large programs while it runs.
+
+Our server-path identity check for 2.0 ran at 32K context. At the default 65K context, GLM leaves about 10 GiB of memory
+free on a 128 GB Strix Halo, the same as the previous release. Reducing GLM's footprint is planned for 2.1.
 
 | | |
 |---|---|
@@ -392,7 +400,7 @@ dense MLA/KDA projections and two-pass sparse attention. In decode and NextN ver
 snapshots, default 1), never from decode.
 
 **Memory.** Weights about 110 GB, the largest of the five. It serves at about 9 GiB free, closest of the five to the 8 GiB floor. Lowest
-`MemAvailable` in the v0.1.3 release run on our desktop: 8 GiB.
+`MemAvailable` in the v0.1.3 release run on our desktop: 9 GiB.
 
 ## MiMo-V2.6-Flash
 
@@ -427,7 +435,7 @@ drafter is found, the engine runs without drafting.
 |---|---|---|
 | Wave32 matvec for routed experts | `STRATA_IDS_W32=0` | The engine sets `STRATA_IDS_W32=1` unless `STRATA_IDS_W32` or `TALUS_MIMO_W32_DENSE` is already set (setting the latter at all, even to 0, keeps the default off). Logit differences are at floating-point rounding level. |
 | WMMA f16 flash attention in prompts | `TALUS_MIMO_FA=0` | `TALUS_MIMO_FA_VER=1` selects the earlier v1 tile. |
-| Confident-prefix verify | `TALUS_MIMO_DF_CONF=0` (greedy), `TALUS_MIMO_DF_CONF_S=0` (sampled) | After the DFlash drafter runs, the round verifies only the longest prefix of its drafts whose running product of the drafter's own confidence in each draft stays at or above 0.6; the rest would mostly be rejected. Greedy output is unchanged (every token is still the model's own argmax); code about 6 % faster. From v0.1.3 sampled requests use it too (threshold 0.6): sampled output keeps the model's distribution, draft acceptance on the sampled chat mix went from 0.60 -> 0.77, and chat is +0.2 % (desktop, v0.1.3 release candidate vs v0.1.2, same session) |
+| Confident-prefix verify | `TALUS_MIMO_DF_CONF=0` (greedy), `TALUS_MIMO_DF_CONF_S=0` (sampled) | After the DFlash drafter runs, the round verifies only the longest prefix of its drafts whose running product of the drafter's own confidence in each draft stays at or above 0.6; the rest would mostly be rejected. Greedy output is unchanged (every token is still the model's own argmax); code about 6 % faster. From v0.1.3 sampled requests use it too (threshold 0.6): sampled output keeps the model's distribution, draft acceptance on the sampled chat mix went from 0.60 -> 0.77, and chat is −1.0 % (desktop, v0.1.3 release candidate vs v0.1.2, same session) |
 | Last-layer tail-row pruning in prompts | `TALUS_MIMO_TAIL_PRUNE=0` | The last layer computes only the rows the output head and the drafter read (about 3 % faster prompts at 32K). Prompt results are bitwise equal; a short request that resumes inside another prompt's pruned rows re-reads up to 1152 rows (1-2 s), so its text can differ from a run without pruning |
 | Padded router rows + streaming router kernel | `TALUS_ROUTER_PAD=0` (`TALUS_F32FEW_STREAM=0`: staged kernel) | A copy of the f32 router weights with rows 512 B apart, skipped when less than 10 GiB would stay free. Output is identical. |
 
@@ -439,7 +447,7 @@ copies), `TALUS_MIMO_GRAPH` (HIP graphs), and the shared prompt switches `TALUS_
 `TALUS_PF_DENSE_MOE`.
 
 **Memory.** Weights and drafter about 92 GB. The engine starts only with 8.5 GiB left free after its allocations (the 8 GiB run floor plus its measured transient). Lowest
-`MemAvailable` in the v0.1.3 release run on our desktop: 15 GiB.
+`MemAvailable` in the v0.1.3 release run on our desktop: 16 GiB.
 
 ## Laguna-S-2.1
 
@@ -498,7 +506,7 @@ is lower. It needs q8 KV.
 per window; the new pass keeps the activations in registers per pass and unrolls the weight loads. Expert mat-vec
 bandwidth 155 -> 208 GB/s (gate+up), 159 -> 198 GB/s (down) (desktop, development build). Bitwise equal to the old pass and to one-row
 decoding (greedy 9/9, teacher-forced KL 0 at 2K against v0.1.2). With the sampled confident-prefix verify above:
-chat −0.9 %, code 0.0 %, edit −0.1 % (desktop, v0.1.3
+chat −0.7 %, code 0.0 %, edit 0.0 % (desktop, v0.1.3
 release candidate vs v0.1.2, same session). `STRATA_EGROUP_V2=0` restores the old pass.
 
 **Exact defaults (kill switches):** `LAGUNA_EXPERT_MAJOR=0` (expert-major routed matvec), `STRATA_MMVQ_XT=0` (wide
@@ -513,7 +521,118 @@ decode matvec without wave32 to match its reference.
 survives restarts and model switches (on by default; see [Prompt cache on disk](#prompt-cache-on-disk)).
 
 **Memory.** Weights about 68 GB; 256K of q8 KV for the full-attention layers fits in the rest. Lowest
-`MemAvailable` in the v0.1.3 release run on our desktop: 36 GiB.
+`MemAvailable` in the v0.1.3 release run on our desktop: 38 GiB.
+
+
+**Agentic clients:** Laguna-S-2.1 can think for more than 16,000 tokens in a single step on harder coding tasks: set your agent client's maximum output tokens to 32,000 (in opencode, `limit.output` for the model), or a reply can stop mid-thought.
+
+## Qwen4-35B-A3B
+
+Mixture-of-experts model from Qwen, new in 2.0. Engine `qwen4exp` at its own geometry: `talus setup` points its run
+config at the second engine build the release ships in `bin/qwen4/` (`talus-cli` and its own `libtalus_kernels.so`);
+the five other models keep `bin/`.
+
+| | |
+|---|---|
+| Weights | Unsloth's `UD-Q4_K_M` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) at the [pinned commit](#pinned-model-files), two shards (about 35 GB); the second holds the per-layer-embedding table |
+| Drafter | **DFlash2 (default):** a block drafter from [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) at the [pinned commit](#pinned-model-files) (`model.safetensors`, `config.json`, `LICENSE`, Apache-2.0; about 0.8 GB). `talus setup` checks the files and moves them into `<model>/dflash2/`; the run config uses DFlash2 only when they are present and valid, and falls back to the MTP configuration otherwise. **MTP (selectable in `talus setup`):** the model's own multi-token-prediction layer; setup builds its runtime from the first GGUF shard (`tools/mtp_rt_gguf.py`, then `tools/mtp_native_experts.py`) and lays our trained draft head over it after a checksum check: `qwen4-35b-a3b-mtp-draft-head.bin` from [j2ipper/Qwen4-35B-A3B-MTP-draft-head](https://huggingface.co/j2ipper/Qwen4-35B-A3B-MTP-draft-head) at the [pinned commit](#pinned-model-files) (69,106,688 bytes; without it, setup falls back to the model's own untrained head with `--spec 3` and no `--spec-min-p`: the same output, slower). Both use the draft vocabulary `data/dv-encode-51068.bin` and a suffix drafter. Greedy output is the same with either drafter and with drafting off |
+| Context / KV | 256K (`--max-context 262144`) |
+| Stop tokens | `<\|im_end\|>` |
+| License | Apache-2.0 (the weights, the DFlash2 drafter and our draft head) |
+| Images | supported. `talus setup` installs Qwen4's own projector (`mmproj-BF16.gguf` from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) at the [pinned commit](#pinned-model-files), 902,822,144 bytes) and adds the same `vision` block as for Qwen3.8; see [Images](#images) |
+| Several clients | experimental, off: see [QWEN4_MIXED_BATCH_EXPERIMENTAL.md](QWEN4_MIXED_BATCH_EXPERIMENTAL.md) |
+
+Shipped arguments (DFlash2, the default):
+
+```
+--cpp-engine --pack <model>/pack --native Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
+--expert-profile data/expert-profile-qwen4-35b.bin --expert-cache 20480 --resident-budget-gib 55
+--prefill auto:16384 --max-context 262144 --suffix-draft 3
+```
+
+Environment the run config sets with DFlash2: `STRATA_Q4_DFLASH=<model>/dflash2`,
+`TALUS_Q4_DFLASH_DV=data/dv-encode-51068.bin`, `TALUS_FN_CPP=1`, `STRATA_ROUTE_WINDOW=1`, `STRATA_SPEC_PROB_DT=0.3`,
+`STRATA_SPEC_PROB_GATE=top`, `STRATA_DF_BRANCH=1`, `STRATA_SPEC_COST_FIXED=0.155`, `STRATA_SPEC_SEED_ISOLATE=2` (every
+request drafts from fresh statistics), the speed switches `STRATA_Q4_FOLD=1`, `STRATA_HC_TOUCH=1`, `STRATA_DF_PLE=1`,
+`STRATA_Q4_KVB=1`, `STRATA_VERIFY_NOPICK=1`, `STRATA_VERIFY_EARLY_SAMPLE=1`, and the prompt-path switches
+`STRATA_PF_HC_UPMIX2=1`, `STRATA_PF_HC_MOEFUSE=1`. Output is the same with and without the speed and prompt-path switches.
+
+With the MTP choice the arguments add `--spec 4 --mtp <model>/mtp/rt --mtp-window 8192 --mtp-draft-vocab
+data/dv-encode-51068.bin --mtp-q4 head --spec-min-p 0.6` (with the trained head), and the environment drops the two
+DFlash2 lines and adds `STRATA_MTP_EXPERTS=native` and `STRATA_SPEC_CUM=0.20,0.50` (on sampled requests the drafter
+stops proposing once its running confidence drops).
+
+**Speed** (tok/s, the release panels, greedy except chat; the 2.0 release tarball on a Framework Desktop, configured by
+`talus setup`, mean of fresh-server rounds):
+
+| Drafter | chat | code | edit |
+|---|---|---|---|
+| DFlash2 (default) | 104.3 | 129.5 | 172.3 |
+| MTP, trained head | 102.4 | 110.9 | 153.7 |
+
+
+**Prompt path.** Long prompts run on the C3 path by default; `STRATA_Q4_PREFILL_REFERENCE=1` (the `prefill` option's
+`reference` choice) selects the reference path instead.
+
+**Reasoning effort:** the template takes `low`, `high` (default), `xhigh` and off; the server also accepts `medium` (runs as high), `max`/`maximum` (run as xhigh) and `none`/`off`/`minimal`/`disabled`/`false` (thinking off), on `reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort` and Anthropic `output_config.effort`; other values are a 400 that lists these.
+
+## Images
+
+From 2.0, Qwen3.8-Flash-Next, Qwen3.8-27B and Qwen4-35B-A3B take images. A native HIP vision encoder in the kernel library
+turns each picture into prompt rows; the server decodes and resizes pictures itself. Text requests run exactly as without it:
+with images enabled, greedy text output is the same as v0.1.9's on both Qwen3.8 models, and Qwen4's text replies are the
+same with and without its `vision` block.
+
+| | |
+|---|---|
+| Projector | each model's `mmproj-BF16.gguf` from its Unsloth repository at the [pinned commit](#pinned-model-files): Flash-Next 907,542,944 bytes, 27B 931,146,432 bytes, Qwen4 902,822,144 bytes (Qwen4 has its own trained vision tower: the Qwen3.8 projectors do not work with it) |
+| Install | `talus setup` (or `talus update`) downloads and checks it and adds a `vision` block to the model's run config; `talus doctor` checks it. `talus setup --advanced` can leave it out |
+| Requests | Chat Completions (`image_url`), Anthropic Messages and Responses; several pictures per request. The response timings include `vision_ms`. A picture sent again reuses its cached prompt rows |
+| Memory | the encoder stays loaded (about 1.1 GB on the 27B, about 1.1 GB on Qwen4); the 27B and Qwen4 still pick their 256K context automatically |
+| Encode time | the GMKtec desktop, Flash-Next, warm: 512×512 61 ms, 1920×1080 0.8 s, 2560×1440 1.9 s, 3840×2160 (scaled to the 4,096-token cap) 2.5 s |
+
+The `vision` block in a run config: `mmproj` (required), `enabled` (`false` turns images off), `max_image_tokens`
+(default 1,024 per picture), `max_total_image_tokens` (default 4,096 per request), `max_images`, `max_image_bytes`,
+`max_pixels`, `cache_mib`, and `preprocess` (`"letterbox"`, the default, or `"direct"`). For a manual install, download
+the projector and add `"vision": {"mmproj": "/path/to/mmproj-BF16.gguf"}`.
+
+Answer quality against llama.cpp with the same model and projector (greedy, 80 items: text in photos, charts, documents,
+everyday photos, exam questions, screenshots, OCR pages and several-picture questions; scores in percent):
+
+| Model | llama.cpp | Talus at llama.cpp's image size | Talus as shipped (1,024 tokens per picture) | OCR character error (llama.cpp / Talus) |
+|---|---|---|---|---|
+| Qwen3.8-Flash-Next | 88.3 | 87.9 (difference 95 % interval −4.2 to +3.3) | 88.3 | 0.63 % / 0.64 % |
+| Qwen3.8-27B | 91.5 | 90.2 (difference 95 % interval −3.75 to 0.0) | 92.9 | 0.04 % / 0.04 % |
+| Qwen4-35B-A3B | 92.2 | 88.4 (difference 95 % interval −8.75 to 0.0) | 88.4 | 1.50 % / 1.50 % |
+
+Flash-Next and the 27B also each ran a 150-minute soak on the GMKtec desktop with text, single, several and large pictures, streamed and not,
+concurrent pairs and client cancels: Flash-Next 4,039 requests, 0 errors, 27B 3,148 requests, 0 errors; the text
+replies in it matched v0.1.9 token for token (373 / 291 checks) and memory stayed flat.
+On Qwen4, image requests give the same output with drafting on as off for greedy requests (temperature 0); a seeded
+sampled request repeats exactly with the same seed, and with drafting on its text for a seed can differ from drafting off,
+as for text ([DETAILS.md](DETAILS.md), sampled drafting).
+DeepSeek, GLM, MiMo and Laguna do not take images.
+
+## DeepSeek V4.1 Flash (Preview)
+
+A 763B mixture-of-experts model, new in 2.0 as a **Preview**: it is installed by `talus setup` as an optional model and
+drafting never changes its output (with drafting on or off, greedy output is identical for the same prompt
+processing), but we make no speed claims for it yet. Its routed experts do not all fit in 128 GB: the engine
+keeps as many layers' experts in memory as fit and reads the rest from disk while it runs.
+
+| | |
+|---|---|
+| Weights | `UD-IQ1_M` from `j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096` at the [pinned commit](#pinned-model-files) |
+| Drafting | prompt lookup; the optional DSpark drafter (`j2ipper/DeepSeek-V4.1-Flash-DSpark`) adds its own drafts. Drafting never changes the output: with drafting on or off, greedy output is identical for the same prompt processing |
+| Run config | `--ds-profile edit` (`chat` is the other profile), 64K context, greedy sampling by default |
+| Checks | against the exact reference, with the shipped bounded prompt processing: KL 0.000781, same top token 99.462 %. Greedy output matches the exact reference REHEARSAL-ds_greedy with exact prompt processing (`TALUS_DS_PF_TRIM=0`); the default bounded prefill first differs at token 12 on that prompt, a near-tie between the top two tokens. 32K serving completes REHEARSAL-ds_serve32k; with setup's configuration the replies repeat run to run 12/12. Also tool calls, needle 60K 15/15, agentic smoke test 5/5, and a 45-minute soak without errors, on both of our machines |
+
+What we measured on one 128 GB machine with the shipped profiles (greedy, warm; cold first requests are slower):
+editing about 52 (laptop) / 56 (desktop) tok/s, code about 29 (laptop) / 31 (desktop) tok/s, chat about 16 (laptop) / 17 (desktop) tok/s depending on
+machine and prompt, and long prompts at about 310 (laptop) / 390 (desktop) tok/s (60K). These are not release-gated speed figures.
+Its 45-minute soak had no errors, identical greedy repeats on the soak's prompts and no memory growth. On the desktop, its speed varies by
+REHEARSAL-ds_soak_var between rounds of the same request, with no trend, so it does not meet our
+±3 % speed-stability rule.
 
 ## Pinned model files
 
@@ -535,6 +654,11 @@ Talus reads each repository at a fixed commit, not at `main`, because a reposito
 | `j2ipper/Laguna-S-2.1-DFlash-GGUF` | `0db718bf50dc2659a9e1df8e944f3ab5d374324c` |
 | `j2ipper/Qwen3.8-27B-W4A4-prompt-v3` | `63e641fff6fc004fe90ad8edddf53662150766d7` |
 | `j2ipper/Qwen3.8-27B-W4A4-prompt` | `ea39c6b1b19fca772d3a2e42324b654371c13656` |
+| `j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096` | `be03911694231d5b37715002beaadfc4327a9a62` |
+| `j2ipper/DeepSeek-V4.1-Flash-DSpark` | `978cc946f15689b5740af0714acbd3304fd74e68` |
+| `unsloth/Qwen4-35B-A3B-GGUF` | `85a51187d937d87d799be9a10fa30732ee31432c` |
+| `j2ipper/Qwen4-35B-A3B-MTP-draft-head` | `96aa7efe8968f681051b0d4bfde7ce96c196b651` |
+| `RadixArk/Qwen4-35B-A3B-Dflash2` | `162f0a55c9d0649a91eaf7d4514df15f6c5c95c8` |
 
 To download by hand, name the commit:
 
@@ -563,8 +687,9 @@ In a talus-server run config, `"prompt_cache_disk": false` (or `"off"`, or a fol
 set the same variables for the engine. talus-tui shows the setting as "Prompt cache on disk".
 
 - **Exact.** For Qwen3.8-27B a restore from disk puts the same bytes back through the same code as a hit in memory,
-  so answers are bit-identical to an engine that never restarted. Laguna reloads the KV its live cache held; greedy
-  answers are identical, and the drafter starts without context after a restore.
+  so answers are bit-identical to an engine that never restarted. Laguna reloads the KV its live cache held; greedy answers are identical, and the drafter starts without context after a restore. For Qwen3.8-Flash-Next, a slot saved and
+  restored on the 2.0 release candidate reused 140 of 161 prompt tokens and its reply text equalled a
+  cold run.
 - **Never stale.** Entries are keyed by the model files, the engine build, the kernel and BLAS libraries, the GPU and
   every numerics switch, so a cache written by another model, quant, build or setting is never read. A file that
   fails any check is deleted and the prompt is read normally.

@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/core/geometry.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -141,6 +145,12 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    // an in-file MTP block after the trunk (Qwen4-35B-A3B blk.40) is the drafter's (tools/mtp_rt_gguf.py), not the
+    // trunk's: Flash-Next has no blk.48, so this changes nothing there
+    if (std::strtol(name.c_str() + 4, nullptr, 10) >= strata::core::kCompiledGeometry.n_layers) return false;
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")

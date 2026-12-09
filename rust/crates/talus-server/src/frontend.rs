@@ -92,6 +92,24 @@ impl TemplateKwargs {
     pub fn thinking_enabled(&self) -> bool {
         self.enable_thinking != Some(false)
     }
+
+    /// The kwargs the chat template is rendered with.
+    pub fn template_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        if let Some(et) = self.enable_thinking {
+            m.insert("enable_thinking".to_string(), serde_json::Value::Bool(et));
+        }
+        if let Some(ref eff) = self.reasoning_effort {
+            m.insert(
+                "reasoning_effort".to_string(),
+                serde_json::Value::String(eff.clone()),
+            );
+        }
+        if let Some(pt) = self.preserve_thinking {
+            m.insert("preserve_thinking".to_string(), serde_json::Value::Bool(pt));
+        }
+        m
+    }
 }
 
 /// Message suffix of a non-text content part refusal; `content_err_code` maps it to `unsupported_content`.
@@ -122,6 +140,7 @@ pub fn unsupported_content_msg(part_type: &str, part: &JsonValue) -> String {
 pub fn content_err_code(msg: &str) -> Option<&'static str> {
     msg.ends_with(UNSUPPORTED_CONTENT_SUFFIX)
         .then_some("unsupported_content")
+        .or_else(|| crate::vision::err_code(msg))
 }
 
 /// Extract text from a content field (string, array of content parts, or null).
@@ -148,7 +167,12 @@ pub fn text_of_content(content: Option<&JsonValue>) -> Result<String, String> {
                         } else if t == "refusal" {
                             // an assistant refusal part replayed from history: text-only, nothing to render (as before)
                         } else {
-                            // image_url / input_image / input_audio / file / ...: no vision or audio encoder yet, so
+                            // image_url / input_image when vision is enabled: insert marker expanded before tokenization
+                            if let Some(marker) = crate::vision::image_part_text(t, p)? {
+                                out.push(marker);
+                                continue;
+                            }
+                            // image_url / input_image / input_audio / file / ...: no encoder for it, so
                             // refuse (HTTP 400 unsupported_content) instead of answering without the input
                             return Err(unsupported_content_msg(t, p));
                         }
@@ -223,7 +247,7 @@ pub fn clean_tools(raw_tools: Option<&JsonValue>) -> Result<Option<Vec<JsonValue
             _ => {
                 return Err(format!(
                     "tool {name:?}: parameters must be a JSON Schema object"
-                ))
+                ));
             }
         };
         out.push(JsonValue::obj(vec![
@@ -312,12 +336,90 @@ pub type NormalizedMessages = (Vec<JsonValue>, Option<Vec<JsonValue>>, TemplateK
 
 /// Convert OpenAI `/v1/chat/completions` request into normalized messages, tools, and template kwargs.
 pub fn openai_to_messages(req: &JsonValue) -> Result<NormalizedMessages, String> {
-    openai_to_messages_with_effort(req, None)
+    openai_to_messages_with_effort(req, None, EffortDialect::Generic)
+}
+
+/// DeepSeek V4.x chat templates (DSML tool calls) take system turns anywhere in the conversation and the efforts
+/// low / high / max (official encoding: low 50, high and xhigh 75, max 100). Templates that contain the DSML marker
+/// get these semantics; all others keep the generic ones.
+pub fn is_ds41_template(src: &str) -> bool {
+    src.contains("\u{ff5c}DSML\u{ff5c}")
+}
+
+/// Qwen4-35B-A3B's chat template takes the efforts xhigh, high (its default), low and off, and raises on any other
+/// value. Keyed on the template's own check of that list, so it follows the loaded template, not a build feature.
+pub fn is_qwen4_template(src: &str) -> bool {
+    src.contains("Supported efforts are xhigh, high, low and off")
+}
+
+/// Which effort semantics the loaded chat template gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffortDialect {
+    Generic,
+    /// DeepSeek V4.x ([`is_ds41_template`]): also takes system turns anywhere in the conversation.
+    Ds41,
+    /// Qwen4-35B-A3B ([`is_qwen4_template`]).
+    Qwen4,
+}
+
+impl EffortDialect {
+    pub fn of_template(src: &str) -> Self {
+        if is_ds41_template(src) {
+            Self::Ds41
+        } else if is_qwen4_template(src) {
+            Self::Qwen4
+        } else {
+            Self::Generic
+        }
+    }
+
+    fn is_ds41(self) -> bool {
+        self == Self::Ds41
+    }
+
+    /// The template effort for a client value: `Ok(None)` turns thinking off. `Generic` is not handled here (its
+    /// per-endpoint mappings predate this and stay as they are).
+    fn map(self, eff: &str) -> Option<Result<Option<String>, String>> {
+        match self {
+            Self::Generic => None,
+            Self::Ds41 => Some(ds41_effort(eff)),
+            Self::Qwen4 => Some(qwen4_effort(eff)),
+        }
+    }
+}
+
+/// Effort for the Qwen4 template: the common client values land on the four it takes; `Ok(None)` turns thinking off.
+pub(crate) fn qwen4_effort(eff: &str) -> Result<Option<String>, String> {
+    match eff {
+        "none" | "off" | "minimal" | "disabled" | "false" => Ok(None),
+        "low" | "high" | "xhigh" => Ok(Some(eff.to_string())),
+        "medium" => Ok(Some("high".to_string())),
+        "max" | "maximum" => Ok(Some("xhigh".to_string())),
+        other => Err(format!(
+            "Unexpected reasoning effort {other}. Supported types for this model are low, medium (runs as high), \
+             high (default), xhigh, max (runs as xhigh), and none."
+        )),
+    }
+}
+
+/// Effort for a DeepSeek V4.x template: `Ok(None)` turns thinking off.
+fn ds41_effort(eff: &str) -> Result<Option<String>, String> {
+    match eff {
+        "none" | "off" | "disabled" => Ok(None),
+        "low" | "high" | "max" => Ok(Some(eff.to_string())),
+        "minimal" => Ok(Some("low".to_string())),
+        // Not in the official encoding: medium takes the default (as llama.cpp does), xhigh is high there.
+        "medium" | "xhigh" => Ok(Some("high".to_string())),
+        other => Err(format!(
+            "Unexpected reasoning effort {other}. Supported types are low, high (default), max, and none."
+        )),
+    }
 }
 
 pub fn openai_to_messages_with_effort(
     req: &JsonValue,
     default_effort: Option<&str>,
+    dialect: EffortDialect,
 ) -> Result<NormalizedMessages, String> {
     if !req.is_object() {
         return Err("request body must be a JSON object".to_string());
@@ -345,6 +447,11 @@ pub fn openai_to_messages_with_effort(
             if !txt.trim().is_empty() {
                 if rest_msgs.is_empty() {
                     sys_parts.push(txt);
+                } else if dialect.is_ds41() {
+                    rest_msgs.push(JsonValue::obj(vec![
+                        ("role", JsonValue::from("system")),
+                        ("content", JsonValue::from(txt)),
+                    ]));
                 } else {
                     rest_msgs.push(JsonValue::obj(vec![
                         ("role", JsonValue::from("user")),
@@ -391,7 +498,7 @@ pub fn openai_to_messages_with_effort(
                         _ => {
                             return Err(
                                 "tool_call arguments must be an object or JSON string".to_string()
-                            )
+                            );
                         }
                     };
                     let fn_entry = JsonValue::obj(vec![
@@ -490,7 +597,15 @@ pub fn openai_to_messages_with_effort(
             req.get("chat_template_kwargs")
                 .and_then(|c| c.get_str("reasoning_effort"))
         });
-    if let Some(eff) = effort {
+    if let Some(mapped) = effort.and_then(|eff| dialect.map(eff)) {
+        match mapped? {
+            None => {
+                kw.enable_thinking = Some(false);
+                kw.reasoning_effort = None;
+            }
+            e => kw.reasoning_effort = e,
+        }
+    } else if let Some(eff) = effort {
         match eff {
             "none" | "minimal" | "off" | "disabled" => {
                 kw.enable_thinking = Some(false);
@@ -521,13 +636,14 @@ pub fn anthropic_to_messages(
     req: &JsonValue,
     think_unasked: bool,
 ) -> Result<NormalizedMessages, String> {
-    anthropic_to_messages_with_effort(req, think_unasked, None)
+    anthropic_to_messages_with_effort(req, think_unasked, None, EffortDialect::Generic)
 }
 
 pub fn anthropic_to_messages_with_effort(
     req: &JsonValue,
     think_unasked: bool,
     default_effort: Option<&str>,
+    dialect: EffortDialect,
 ) -> Result<NormalizedMessages, String> {
     if !req.is_object() {
         return Err("request body must be a JSON object".to_string());
@@ -575,6 +691,11 @@ pub fn anthropic_to_messages_with_effort(
                 } else if out.len() == 1 && out[0].get_str("role") == Some("system") {
                     let joined = format!("{}\n\n{}", out[0].get_str("content").unwrap_or(""), txt);
                     out[0].insert("content", JsonValue::from(joined));
+                } else if dialect.is_ds41() {
+                    out.push(JsonValue::obj(vec![
+                        ("role", JsonValue::from("system")),
+                        ("content", JsonValue::from(txt)),
+                    ]));
                 } else {
                     out.push(JsonValue::obj(vec![
                         ("role", JsonValue::from("user")),
@@ -648,7 +769,10 @@ pub fn anthropic_to_messages_with_effort(
                     tool_results.push(txt);
                 }
                 "image" | "document" | "audio" | "video" | "file" => {
-                    return Err(unsupported_content_msg(btype, b));
+                    let Some(marker) = crate::vision::image_part_text(btype, b)? else {
+                        return Err(unsupported_content_msg(btype, b));
+                    };
+                    text_parts.push(marker);
                 }
                 _ => {}
             }
@@ -703,19 +827,29 @@ pub fn anthropic_to_messages_with_effort(
         .and_then(|o| o.get_str("effort"))
         .or_else(|| req.get_str("reasoning_effort"))
     {
-        match eff {
-            "none" | "minimal" | "off" | "disabled" => {
-                kw.enable_thinking = Some(false);
-                kw.reasoning_effort = None;
+        if let Some(mapped) = dialect.map(eff) {
+            match mapped? {
+                None => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                e => kw.reasoning_effort = e,
             }
-            "max" | "xhigh" | "high" => {
-                kw.reasoning_effort = Some("xhigh".to_string());
-            }
-            "medium" | "low" => {
-                kw.reasoning_effort = Some(eff.to_string());
-            }
-            other => {
-                return Err(format!("Unexpected reasoning effort {other}"));
+        } else {
+            match eff {
+                "none" | "minimal" | "off" | "disabled" => {
+                    kw.enable_thinking = Some(false);
+                    kw.reasoning_effort = None;
+                }
+                "max" | "xhigh" | "high" => {
+                    kw.reasoning_effort = Some("xhigh".to_string());
+                }
+                "medium" | "low" => {
+                    kw.reasoning_effort = Some(eff.to_string());
+                }
+                other => {
+                    return Err(format!("Unexpected reasoning effort {other}"));
+                }
             }
         }
     }
@@ -1103,7 +1237,28 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
                     raw_val = s;
                 }
                 let prop_schema = props.and_then(|p| p.get(&key));
-                args.insert(key, coerce_param_value(raw_val, prop_schema));
+                // XML has no typed bool token, and Qwen sometimes emits Python spelling.
+                // Keep schemas that admit strings and literal JSON arguments untouched.
+                let raw = match raw_val.trim() {
+                    value @ ("True" | "False") => {
+                        let types = schema_types(prop_schema);
+                        if types.iter().any(|ty| ty == "boolean")
+                            && types
+                                .iter()
+                                .all(|ty| matches!(ty.as_str(), "boolean" | "null"))
+                        {
+                            if value == "True" {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                        } else {
+                            raw_val
+                        }
+                    }
+                    _ => raw_val,
+                };
+                args.insert(key, coerce_param_value(raw, prop_schema));
                 cursor = &val_rest[p_end + "</parameter>".len()..];
             }
             return Some(ToolCall {
@@ -1188,6 +1343,67 @@ pub fn parse_tool_call(body: &str, schemas: Option<&[JsonValue]>) -> Option<Tool
     None
 }
 
+const DSML_OPEN: &str = "<\u{ff5c}DSML\u{ff5c} calls>";
+const DSML_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} calls>";
+const DSML_INVOKE: &str = "<\u{ff5c}DSML\u{ff5c} invoke name=\"";
+const DSML_INVOKE_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} invoke>";
+const DSML_PARAM: &str = "<\u{ff5c}DSML\u{ff5c} parameter name=\"";
+const DSML_PARAM_CLOSE: &str = "</\u{ff5c}DSML\u{ff5c} parameter>";
+
+/// The calls in the body of a DeepSeek V4.x `<｜DSML｜ calls>` block (what the chat template renders for assistant
+/// tool calls, read back): `<｜DSML｜ invoke name="F">` holding `<｜DSML｜ parameter name="K" string="true|false">V
+/// </｜DSML｜ parameter>` lines; `string="true"` values are the text as is, the others JSON (read as the schema
+/// type if they do not parse). `None` when the block holds no complete invoke.
+pub fn parse_dsml_calls(body: &str, schemas: Option<&[JsonValue]>) -> Option<Vec<ToolCall>> {
+    let mut calls = Vec::new();
+    let mut cur = body;
+    while let Some(i) = cur.find(DSML_INVOKE) {
+        let after = &cur[i + DSML_INVOKE.len()..];
+        let q = after.find("\">")?;
+        let name = after[..q].trim().to_string();
+        let rest = &after[q + 2..];
+        let end = rest.find(DSML_INVOKE_CLOSE)?;
+        let props = schemas
+            .and_then(|t| t.iter().find(|d| d.get_str("name") == Some(name.as_str())))
+            .and_then(|t| t.get("parameters"))
+            .and_then(|p| p.get("properties"));
+        let mut args = ArgsBuilder::default();
+        let mut pc = &rest[..end];
+        while let Some(j) = pc.find(DSML_PARAM) {
+            let a = &pc[j + DSML_PARAM.len()..];
+            let Some(gt) = a.find('>') else { break };
+            let attrs = &a[..gt];
+            let (key, is_str) = match attrs.find('"') {
+                Some(k) => (
+                    attrs[..k].to_string(),
+                    attrs[k..].contains("string=\"true\""),
+                ),
+                None => (attrs.to_string(), false),
+            };
+            let v = &a[gt + 1..];
+            let Some(ve) = v.find(DSML_PARAM_CLOSE) else {
+                break;
+            };
+            let raw = &v[..ve];
+            let val = if is_str {
+                JsonValue::from(raw)
+            } else {
+                JsonValue::parse(raw.trim())
+                    .unwrap_or_else(|_| coerce_param_value(raw, props.and_then(|p| p.get(&key))))
+            };
+            args.insert(key, val);
+            pc = &v[ve + DSML_PARAM_CLOSE.len()..];
+        }
+        calls.push(ToolCall {
+            id: format!("call_{}", next_hex_id(24)),
+            name,
+            arguments: args.finish(),
+        });
+        cur = &rest[end + DSML_INVOKE_CLOSE.len()..];
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParserState {
     Reasoning,
@@ -1223,6 +1439,8 @@ pub struct OutputParser {
     pub recovered_from_reasoning: bool,
     /// What has been read of the open call, so a piece only costs its own length.
     scan: CallScan,
+    /// DeepSeek V4.x: tool calls are `<｜DSML｜ calls>` blocks (see [`parse_dsml_calls`]).
+    dsml: bool,
 }
 
 /// Progress through the open call held in `OutputParser::buf`. The buffer only grows while a call is open, so nothing
@@ -1284,7 +1502,90 @@ impl OutputParser {
             refused: 0,
             recovered_from_reasoning: false,
             scan: CallScan::default(),
+            dsml: false,
         }
+    }
+
+    /// DeepSeek V4.x DSML tool calls instead of the `<tool_call>` forms (no bare-call recovery).
+    pub fn with_dsml(mut self, on: bool) -> Self {
+        self.dsml = on;
+        if on {
+            self.recover = false;
+            self.reasoning_rescue = false;
+        }
+        self
+    }
+
+    /// The tool-call events of each call.
+    fn push_calls(&mut self, out: &mut Vec<Event>, calls: Vec<ToolCall>) {
+        for call in calls {
+            let start_call = ToolCall {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: JsonValue::empty_obj(),
+            };
+            out.push(Event::tool_start(start_call.clone()));
+            out.push(Event::tool_args(
+                call.arguments.to_json_string(),
+                start_call,
+            ));
+            out.push(Event::tool_call(call));
+        }
+        self.call_ended();
+    }
+
+    /// DSML mode, answer text: open a calls block, or send the text on, holding back a possible opener and the
+    /// newlines the template puts before a block.
+    fn feed_dsml_content(&mut self, out: &mut Vec<Event>) -> bool {
+        if self.has_tools {
+            if let Some(pos) = self.buf.find(DSML_OPEN) {
+                let before = self.buf[..pos].trim_end_matches(['\r', '\n']).to_string();
+                if !before.is_empty() {
+                    let ev = self.sent_content(before);
+                    out.push(ev);
+                }
+                self.buf.drain(..pos + DSML_OPEN.len());
+                self.scan = CallScan::default();
+                self.state = ParserState::Call;
+                return true;
+            }
+        }
+        let hold = if self.has_tools {
+            let h = partial_suffix_len(&self.buf, &[DSML_OPEN]);
+            let t = self.buf[..self.buf.len() - h]
+                .trim_end_matches(['\r', '\n'])
+                .len();
+            self.buf.len() - t
+        } else {
+            0
+        };
+        let emit_len = self.buf.len() - hold;
+        if emit_len > 0 && self.buf.is_char_boundary(emit_len) {
+            let text: String = self.buf.drain(..emit_len).collect();
+            let ev = self.sent_content(text);
+            out.push(ev);
+        }
+        false
+    }
+
+    /// DSML mode, inside a calls block: the calls once the block closes; a block that holds none is text.
+    fn feed_dsml_call(&mut self, out: &mut Vec<Event>) -> bool {
+        let Some(end) = find_resuming(&self.buf, DSML_CLOSE, &mut self.scan.tool_close_from) else {
+            return false;
+        };
+        let body: String = self.buf.drain(..end + DSML_CLOSE.len()).collect();
+        let body = &body[..end];
+        match parse_dsml_calls(body, self.tools.as_deref()) {
+            Some(calls) => self.push_calls(out, calls),
+            None => {
+                let ev = self.sent_content(format!("{DSML_OPEN}{body}{DSML_CLOSE}"));
+                out.push(ev);
+            }
+        }
+        let trimmed = self.buf.trim_start_matches(['\r', '\n']).to_string();
+        self.buf = trimmed;
+        self.state = ParserState::Content;
+        true
     }
 
     /// Does the `</function>` of the open call end it, without its `</tool_call>`? Returns where it ends.
@@ -1442,6 +1743,12 @@ impl OutputParser {
                         }
                         self.lead = false;
                     }
+                    if self.dsml {
+                        if self.feed_dsml_content(&mut out) {
+                            continue;
+                        }
+                        break;
+                    }
                     // Check for <tool_call> or (when recover is true) bare <function=
                     let tc_pos = if self.has_tools {
                         self.wrapped_opener()
@@ -1497,6 +1804,12 @@ impl OutputParser {
                         self.buf.drain(..emit_len);
                         let ev = self.sent_content(text);
                         out.push(ev);
+                    }
+                    break;
+                }
+                ParserState::Call | ParserState::ReasoningCall if self.dsml => {
+                    if self.feed_dsml_call(&mut out) {
+                        continue;
                     }
                     break;
                 }
@@ -1606,6 +1919,13 @@ impl OutputParser {
             }
             ParserState::Content => {
                 out.push(Event::content(leftover));
+            }
+            ParserState::Call | ParserState::ReasoningCall if self.dsml => {
+                // a block cut off (length, stop string): its complete invokes are the calls
+                match parse_dsml_calls(&leftover, self.tools.as_deref()) {
+                    Some(calls) => self.push_calls(&mut out, calls),
+                    None => out.push(Event::content(format!("{DSML_OPEN}{leftover}"))),
+                }
             }
             ParserState::Call | ParserState::ReasoningCall => {
                 if let Some(call) = parse_tool_call(&leftover, self.tools.as_deref()) {
@@ -2339,5 +2659,114 @@ mod tight_recovery_tests {
         ] {
             assert_eq!(run(text, true), run(text, false), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ds41_dialect_tests {
+    use super::*;
+
+    fn req(effort: &str) -> JsonValue {
+        JsonValue::parse(&format!(
+            r#"{{"messages":[{{"role":"system","content":"A"}},{{"role":"user","content":"one"}},
+            {{"role":"assistant","content":"ok"}},{{"role":"system","content":"B"}},{{"role":"user","content":"two"}}],
+            "reasoning_effort":"{effort}"}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn mid_system_and_effort() {
+        let roles = |m: &[JsonValue]| {
+            m.iter()
+                .map(|x| x.get_str("role").unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let (m, _, kw) =
+            openai_to_messages_with_effort(&req("max"), None, EffortDialect::Ds41).unwrap();
+        assert_eq!(roles(&m), ["system", "user", "assistant", "system", "user"]);
+        assert_eq!(kw.reasoning_effort.as_deref(), Some("max"));
+        let (m, _, _) =
+            openai_to_messages_with_effort(&req("low"), None, EffortDialect::Generic).unwrap();
+        assert_eq!(roles(&m), ["system", "user", "assistant", "user", "user"]);
+        assert!(openai_to_messages_with_effort(&req("max"), None, EffortDialect::Generic).is_err());
+        for (e, want) in [
+            ("xhigh", Some("high")),
+            ("medium", Some("high")),
+            ("minimal", Some("low")),
+            ("none", None),
+        ] {
+            let (_, _, kw) =
+                openai_to_messages_with_effort(&req(e), None, EffortDialect::Ds41).unwrap();
+            assert_eq!(kw.reasoning_effort.as_deref(), want, "{e}");
+            assert_eq!(kw.enable_thinking == Some(false), want.is_none(), "{e}");
+        }
+        assert!(
+            is_ds41_template("x <\u{ff5c}DSML\u{ff5c} calls> y")
+                && !is_ds41_template("<tool_call>")
+        );
+    }
+
+    fn run(
+        out: &str,
+        thinking: bool,
+        tools: bool,
+        piece: usize,
+    ) -> (String, String, Vec<ToolCall>) {
+        let t = tools.then(|| {
+            vec![JsonValue::parse(
+                r#"{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}"#,
+            )
+            .unwrap()]
+        });
+        let mut p = OutputParser::new(thinking, t, true, true, true).with_dsml(true);
+        let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
+        let chars: Vec<char> = out.chars().collect();
+        let mut evs = Vec::new();
+        for ch in chars.chunks(piece) {
+            evs.extend(p.feed(&ch.iter().collect::<String>()));
+        }
+        evs.extend(p.finish());
+        for e in evs {
+            match e.kind {
+                EventKind::Reasoning => r += &e.text,
+                EventKind::Content => c += &e.text,
+                EventKind::ToolCall => calls.push(e.call.unwrap()),
+                _ => {}
+            }
+        }
+        (r, c, calls)
+    }
+
+    #[test]
+    fn dsml_calls() {
+        let d = "\u{ff5c}DSML\u{ff5c}";
+        let out = format!(
+            "Need weather.</think>Checking.\n\n<{d} calls>\n<{d} invoke name=\"get_weather\">\n\
+             <{d} parameter name=\"city\" string=\"true\">Paris, \"FR\"</{d} parameter>\n\
+             <{d} parameter name=\"days\" string=\"false\">3</{d} parameter>\n</{d} invoke>\n\
+             <{d} invoke name=\"get_weather\">\n<{d} parameter name=\"city\" string=\"true\">Rome</{d} parameter>\n\
+             </{d} invoke>\n</{d} calls>"
+        );
+        for piece in [1, 3, 7, 1000] {
+            let (r, c, calls) = run(&out, true, true, piece);
+            assert_eq!(
+                (r.as_str(), c.as_str()),
+                ("Need weather.", "Checking."),
+                "piece {piece}"
+            );
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].name, "get_weather");
+            assert_eq!(
+                calls[0].arguments.to_json_string(),
+                r#"{"city": "Paris, \"FR\"", "days": 3}"#
+            );
+            assert_eq!(calls[1].arguments.to_json_string(), r#"{"city": "Rome"}"#);
+        }
+        // no tools declared: the block is text; plain answers keep their newlines
+        let (_, c, calls) = run(&out, true, false, 2);
+        assert!(calls.is_empty() && c.contains("calls>"));
+        let (_, c, _) = run("a\n\nb\n", false, true, 1);
+        assert_eq!(c, "a\n\nb\n");
     }
 }

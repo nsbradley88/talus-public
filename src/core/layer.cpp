@@ -175,6 +175,10 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+bool layer_native_bf16() { return native_bf16_projections; }
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
@@ -850,11 +854,22 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) { qsa_state_zero(st, g, stream, -1); }
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, int64_t cells) {
+    const QsaShapes s = qsa_shapes(g);
+    cudaStream_t cs = (cudaStream_t) stream;
+    // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
+    int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
+    // HWM zero: an identity page table puts position p in page p / page_size, and the pools are page-major
+    if (cells >= 0 && st.kv_mode == 0) live_slots = std::min<int64_t>(live_slots, (cells + s.page_size - 1) / s.page_size);
+#else
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
     const int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     const size_t rows = (size_t) live_slots * s.n_head_kv * s.page_size;
     if (st.kv_hybrid) {
         cudaMemsetAsync(st.k_q, 0, rows * s.head_dim, cs);

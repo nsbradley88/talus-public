@@ -63,6 +63,9 @@ pub enum Role {
     W4i,
     /// Qwen3.8-27B's Fast-tier prompt weights (`TALUS_Q27_W4I=fast`). Opt-in; failed the quality gate.
     W4iFast,
+    /// The vision projector (mmproj) for image input (Talus 2.0: Qwen3.8-Flash-Next). On by default; the run config gets
+    /// a `vision` block naming it (talus-server `vision.mmproj`).
+    Vision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +124,9 @@ pub enum Prep {
     /// Qwen3.8-Flash-Next: a Strata pack from the GGUF (`tools/iq_pack.py`) and, with the drafters, the MTP draft
     /// layer built from the original checkpoint's MTP tensors (`tools/mtp_fetch.py`, `mtp_pack.py`, `mtp_rt.py`).
     FlashNextPack,
+    /// Qwen4-35B-A3B (Talus 2.0): the same Strata pack (`tools/iq_pack.py`) and, with the drafters, the MTP runtime
+    /// files built from the GGUF's own MTP block (`tools/mtp_rt_gguf.py`; no second download).
+    Qwen4Pack,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -175,7 +181,13 @@ impl ModelInstall {
 
     /// The files an install with these choices downloads.
     pub fn selected_files(&self, c: &Choices) -> Vec<&'static FileSpec> {
-        self.files.iter().filter(|f| c.wants(f.role)).collect()
+        // a file whose repository is not published yet (UNPUBLISHED revision) is never fetched nor counted as missing
+        self.files
+            .iter()
+            .filter(|f| c.wants(f.role) && f.revision() != UNPUBLISHED)
+            // Qwen4 with the MTP drafter selected (q4_mtp): the DFlash2 drafter is not downloaded
+            .filter(|f| !(c.q4_mtp && f.repo == QWEN4_DFLASH2_REPO))
+            .collect()
     }
 
     /// Bytes of the files these choices download (before subtracting what is already there).
@@ -207,6 +219,18 @@ pub struct Choices {
     /// drafter in v0.1.2). Off by default.
     #[serde(default)]
     pub opt_drafter: bool,
+    /// Image input: the model's vision projector (`Role::Vision`) and the run config's `vision` block. On by default,
+    /// also for installs saved before 2.0 (serde default), so `talus update` / `doctor --fix` fetch the projector.
+    #[serde(default = "yes")]
+    pub vision: bool,
+    /// Qwen4-35B-A3B: the MTP drafter instead of the DFlash2 block drafter (DsV, the default since merge13). Off by
+    /// default; installs saved before merge13 get DsV once the DFlash2 drafter is downloaded (serde default).
+    #[serde(default)]
+    pub q4_mtp: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Choices {
@@ -216,6 +240,8 @@ impl Default for Choices {
             w4i: true,
             w4i_fast: false,
             opt_drafter: false,
+            vision: true,
+            q4_mtp: false,
         }
     }
 }
@@ -228,6 +254,7 @@ impl Choices {
             Role::W4i => self.w4i,
             Role::W4iFast => self.w4i_fast,
             Role::DrafterOptIn => self.drafters && self.opt_drafter,
+            Role::Vision => self.vision,
         }
     }
 }
@@ -240,6 +267,20 @@ const DRAFT_VOCAB: &str = "j2ipper/draft-vocab";
 /// Qwen3.8-Flash-Next UD quant in place on 2026-11-04 (new weights, new shard layout), and ggml-org replaced the MiMo
 /// drafter on 2026-11-01. Every number Talus publishes applies to the files below, whose sizes and LFS hashes at these
 /// commits equal `MODELS` (`scripts/release/check-hf-pins.py` checks them against Hugging Face).
+/// The revision of a repository the operator has not published yet. Its files are skipped (never downloaded, never
+/// "missing"); the model then runs without them (Qwen4-35B-A3B: the untrained drafter head, exact output, slower).
+/// Replace it with the real commit once the upload exists; scripts/release/check-hf-pins.py fails on it at the cut.
+pub const UNPUBLISHED: &str = "UNPUBLISHED-operator-upload-pending";
+
+/// The commit of `j2ipper/Qwen4-35B-A3B-MTP-draft-head` that holds the trained MTP draft head (run sd2u, sha256
+/// e041722b..., operator 2026-12-09: publish). PIN: replace the placeholder with the 40-hex commit id the upload printed.
+/// While it is a placeholder, `download::tests::every_repository_in_the_manifest_is_pinned` fails, so no build that runs
+/// the talus-setup tests can ship it.
+pub const QWEN4_MTP_HEAD_COMMIT: &str = "96aa7efe8968f681051b0d4bfde7ce96c196b651";
+
+/// The DFlash2 block drafter's repository (Qwen4-35B-A3B; downloaded only when DsV is selected, `!q4_mtp`).
+pub const QWEN4_DFLASH2_REPO: &str = "RadixArk/Qwen4-35B-A3B-Dflash2";
+
 pub const HF_REVISIONS: &[(&str, &str)] = &[
     (
         "unsloth/Qwen3.8-27B-GGUF",
@@ -284,6 +325,30 @@ pub const HF_REVISIONS: &[(&str, &str)] = &[
     (
         "j2ipper/Qwen3.8-27B-W4A4-prompt-v3",
         "63e641fff6fc004fe90ad8edddf53662150766d7",
+    ),
+    (
+        "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+        "be03911694231d5b37715002beaadfc4327a9a62",
+    ),
+    (
+        "j2ipper/DeepSeek-V4.1-Flash-DSpark",
+        "978cc946f15689b5740af0714acbd3304fd74e68",
+    ),
+    (
+        "unsloth/Qwen4-35B-A3B-GGUF",
+        "85a51187d937d87d799be9a10fa30732ee31432c",
+    ),
+    // the trained MTP draft head (operator 12-05 16:39Z: pinned download; 17:01Z: retrained without Dolly = run sd2u,
+    // lead 18:29Z); operator 2026-12-09: publish. Pinned by QWEN4_MTP_HEAD_COMMIT (one-line edit when the upload exists)
+    (
+        "j2ipper/Qwen4-35B-A3B-MTP-draft-head",
+        QWEN4_MTP_HEAD_COMMIT,
+    ),
+    // the DFlash2 block drafter for Qwen4-35B-A3B (operator 2026-12-08: DFlash2 the Qwen4 default), Apache-2.0,
+    // public, sha-pinned file list below
+    (
+        "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
     ),
 ];
 
@@ -335,6 +400,14 @@ pub const MODELS: &[ModelInstall] = &[
                 sha256: "d293452b9031fa58d3fe6e70fd8f6534575bfe548d0abfc2208346d6f9887cc3",
                 role: Role::W4iFast,
             },
+            // Talus 2.0: native HIP vision for the 27B (BF16 projector, same pinned revision as the weights)
+            FileSpec {
+                repo: "unsloth/Qwen3.8-27B-GGUF",
+                path: "mmproj-BF16.gguf",
+                size: 931_146_432,
+                sha256: "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53",
+                role: Role::Vision,
+            },
         ],
         prep: Prep::None,
         prep_bytes: (0, 0),
@@ -374,6 +447,14 @@ pub const MODELS: &[ModelInstall] = &[
                 size: 43_836_407_744,
                 sha256: "d4634e6d84f0ebb0940be15c90d3790bf6464e3dea3a1cddc567dc0e83ad8833",
                 role: Role::Weights,
+            },
+            // Talus 2.0: native HIP vision (GH #3). The file every vision gate ran (BF16 projector, same revision).
+            FileSpec {
+                repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
+                path: "mmproj-BF16.gguf",
+                size: 907_542_944,
+                sha256: "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355",
+                role: Role::Vision,
             },
         ],
         prep: Prep::FlashNextPack,
@@ -544,11 +625,198 @@ pub const MODELS: &[ModelInstall] = &[
         prompt_tps: 1154.0,
         context: "256K",
     },
+    ModelInstall {
+        id: "deepseek-v4.1-flash",
+        files: &[
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00006.gguf",
+                size: 5_783_552,
+                sha256: "b6cb1c842a7d4827f713f2115210c74853a5f011776824f5ed044044b2701248",
+                role: Role::Weights,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00002-of-00006.gguf",
+                size: 49_707_881_984,
+                sha256: "e481ee319decc45ce430869233827ebb089c17213cb91626693aa654d921a6a2",
+                role: Role::Weights,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00003-of-00006.gguf",
+                size: 49_293_205_504,
+                sha256: "61be5ffcd87e17446d5f95b166eeb4cc06e4967b6ee3c1cfb9cbce2390773dc6",
+                role: Role::Weights,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00004-of-00006.gguf",
+                size: 40_803_504_140,
+                sha256: "de1e11d60259155c8f065b8a2074f569409a602761d06c39d85de82350b0a7ed",
+                role: Role::Weights,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00005-of-00006.gguf",
+                size: 106,
+                sha256: "e93d8c7a65d1e8973e0c3a714dc7a9bb93ab1214a57cffed4b57da58b7a4eabf",
+                role: Role::Weights,
+            },
+            FileSpec {
+                // the Engram table (IQ4_NL), read with O_DIRECT: keep it on a local NVMe
+                repo: "j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096",
+                path: "DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00006-of-00006.gguf",
+                size: 110_595_290_816,
+                sha256: "3dac4c54893ad7aa89103c0028500eadc78e74112cef3a2930a97e67dc9fb4f3",
+                role: Role::Weights,
+            },
+            FileSpec {
+                // the DSpark drafter (P3), optional: without it the engine drafts by prompt lookup only
+                repo: "j2ipper/DeepSeek-V4.1-Flash-DSpark",
+                path: "DeepSeek-V4.1-Flash-DSpark.gguf",
+                size: 7_972_959_936,
+                sha256: "9438de8accbc27d7a2e089ace18bb515cb5cfdee491c21ff3d17f36d9c0a7648",
+                role: Role::Drafter,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-DSpark",
+                path: "DeepSeek-V4.1-Flash-DSpark-experts.IQ3_XXS.bin",
+                size: 5_202_247_680,
+                sha256: "57349453739912d19c63cb8a62e4cb492d5c93e52c9870fc937593acf8f8fb2b",
+                role: Role::Drafter,
+            },
+            FileSpec {
+                // the experts' offset map (dspark.rs reads `<experts>.json`); the profile needs it to load the pack
+                repo: "j2ipper/DeepSeek-V4.1-Flash-DSpark",
+                path: "DeepSeek-V4.1-Flash-DSpark-experts.IQ3_XXS.bin.json",
+                size: 58_689,
+                sha256: "c443c6aaba64c126aebfd2b2cd6ab0c8ebed370bf6b16b295a8db9eb42580e08",
+                role: Role::Drafter,
+            },
+            FileSpec {
+                repo: "j2ipper/DeepSeek-V4.1-Flash-DSpark",
+                path: "DeepSeek-V4.1-Flash-DSpark-dense.Q4_K.gguf",
+                size: 317_621_984,
+                sha256: "1a6afffb6c06f4168f1d3b9908d5fc95baa9601f6b69bdee10e2c85a14bd882f",
+                role: Role::Drafter,
+            },
+        ],
+        prep: Prep::None,
+        prep_bytes: (0, 0),
+        desktop_fit: DesktopFit::HeadlessOnly,
+        needs_big_gtt: true,
+        min_start_gib: Some(100),
+        // P* serve gates (the laptop): lowest MemAvailable 20.6 GiB (chat, cut 30) / 28.4 GiB (edit, cut 28)
+        release_free_gib: 20,
+        auto_context_gib: 0,
+        auto_pack_gib: 0,
+        // P* (Talus 2.0): the chat and edit profiles' measured speeds are in docs/RESULTS.md. Prompt: a 60K needle
+        // through talus-server (edit profile, PC 1408), measured over 3 seeds (not the 2K cell other models report)
+        chat_tps: 22.5,
+        prompt_tps: 374.0,
+        context: "64K",
+    },
+    // Talus 2.0: Qwen4-35B-A3B. Its engine runs from bin/qwen4/ (GEOMETRY_DIRS). Values marked TUNE come from the
+    // release run after tuning (rd/v2.0-prep/release/QWEN4-INCLUSION.md R3); everything else is final.
+    ModelInstall {
+        id: "qwen4-35b-a3b",
+        files: &[
+            FileSpec {
+                repo: "unsloth/Qwen4-35B-A3B-GGUF",
+                path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+                size: 23_664_328_800,
+                sha256: "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+                role: Role::Weights,
+            },
+            // the per-layer-embedding n-gram table only
+            FileSpec {
+                repo: "unsloth/Qwen4-35B-A3B-GGUF",
+                path: "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+                size: 11_520_258_240,
+                sha256: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+                role: Role::Weights,
+            },
+            // the trained MTP draft head (run sd2u; the only non-derivable drafter file; prep builds the rest from the
+            // GGUF and lays this over the untrained head after the sha256 check). Pinned at QWEN4_MTP_HEAD_COMMIT.
+            FileSpec {
+                repo: "j2ipper/Qwen4-35B-A3B-MTP-draft-head",
+                path: "qwen4-35b-a3b-mtp-draft-head.bin",
+                size: 69_106_688,
+                sha256: "e041722ba57bf77e2022b2cd784a32be3e70a913e7bcb56c3110a48783186c04",
+                role: Role::Drafter,
+            },
+            // the DFlash2 block drafter (RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55, Apache-2.0;
+            // LICENSE kept next to the weights for the notice). Prep moves the three files into <model>/dflash2/ after the
+            // sha256 check and writes the DFLASH2 marker; the run config uses DFlash2 only when that marker is valid,
+            // else the MTP configuration above (the fallback when the weights are absent).
+            FileSpec {
+                repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                path: "model.safetensors",
+                size: 790_326_352,
+                sha256: "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+                role: Role::Drafter,
+            },
+            FileSpec {
+                repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                path: "config.json",
+                size: 2_072,
+                sha256: "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+                role: Role::Drafter,
+            },
+            FileSpec {
+                repo: "RadixArk/Qwen4-35B-A3B-Dflash2",
+                path: "LICENSE",
+                size: 11_539,
+                sha256: "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea",
+                role: Role::Drafter,
+            },
+            // Qwen4 images: Qwen4's own BF16 projector at the pinned revision. Same
+            // qwen3vl_merger architecture as Flash-Next's, its own trained weights, merger output 2048 (= the text width).
+            FileSpec {
+                repo: "unsloth/Qwen4-35B-A3B-GGUF",
+                path: "mmproj-BF16.gguf",
+                size: 902_822_144,
+                sha256: "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e",
+                role: Role::Vision,
+            },
+        ],
+        prep: Prep::Qwen4Pack,
+        // the pack (about 0.77 GB: index + dense; the experts stay in the GGUF), with the drafters also the MTP runtime
+        // files (0.30 GB)
+        prep_bytes: (GB, 2 * GB),
+        desktop_fit: DesktopFit::Yes,
+        needs_big_gtt: false,
+        min_start_gib: None,
+        // lowest MemAvailable at the shipped 256K window with the drafter: 85.4 GiB (the laptop, ship config
+        // q4ps-5454303e). TUNE: re-measured with the final drafter (sd2 head) in the ship bundle
+        release_free_gib: 85,
+        auto_context_gib: 0,
+        auto_pack_gib: 0,
+        // TUNE: the 2.0 release run's chat and 2K prompt speeds
+        chat_tps: 0.0,
+        prompt_tps: 0.0,
+        // the largest window that validated (operator 12-05 11:21Z)
+        context: "256K",
+    },
 ];
 
 /// What setup says about an opt-in drafter before offering it.
 pub const OPT_DRAFTER_NOTE: &str =
     "This drafter is not downloaded by default: check its license first.";
+
+/// Talus 2.0: models whose `qwen4exp` engine is compiled for their own shape (CMake `STRATA_GEOMETRY`, cargo feature
+/// `qwen4_35b`) run a second `talus-cli` + `libtalus_kernels.so` pair from this subdirectory of `bin/` (release tarball
+/// and install.sh put it there). Every other model runs the programs in `bin/` itself.
+pub const GEOMETRY_DIRS: &[(&str, &str)] = &[("qwen4-35b-a3b", "qwen4")];
+
+/// The `bin/` subdirectory of a model's engine programs (see [`GEOMETRY_DIRS`]), or None for `bin/` itself.
+pub fn geometry_dir(id: &str) -> Option<&'static str> {
+    GEOMETRY_DIRS
+        .iter()
+        .find(|(m, _)| *m == id)
+        .map(|(_, d)| *d)
+}
 
 pub fn get(id: &str) -> Option<&'static ModelInstall> {
     MODELS.iter().find(|m| m.id == id)
@@ -573,6 +841,8 @@ pub fn resolve(token: &str) -> Option<&'static ModelInstall> {
             "glm-5.3-flash" => &["glm"],
             "mimo-v2.6-flash" => &["mimo"],
             "laguna-s-2.1" => &["laguna"],
+            "deepseek-v4.1-flash" => &["ds", "ds41", "deepseek", "dsv4"],
+            "qwen4-35b-a3b" => &["qwen4", "q4", "35b", "qwen4-35b"],
             _ => &[],
         }
     };
@@ -659,13 +929,29 @@ mod tests {
         let no_draft = Choices {
             drafters: false,
             w4i: false,
+            vision: false,
             ..d
         };
         assert_eq!(q.selected_files(&no_draft).len(), 1);
-        // about 17 GB with drafters plus the 2.2 GB sidecar
-        let gb = q.download_bytes(&no_w4) as f64 / 1e9;
+        // Talus 2.0: the vision projector is a default download (931,146,432 bytes) on top of the text files
+        assert_eq!(
+            q.selected_files(&Choices {
+                vision: true,
+                ..no_draft
+            })
+            .len(),
+            2
+        );
+        let tv = Choices { vision: false, ..d };
+        assert_eq!(q.download_bytes(&d) - q.download_bytes(&tv), 931_146_432);
+        // without the projector: about 17 GB with drafters plus the 2.2 GB sidecar (unchanged since v0.1.2)
+        let gb = q.download_bytes(&Choices {
+            vision: false,
+            ..no_w4
+        }) as f64
+            / 1e9;
         assert!((16.0..18.0).contains(&gb), "{gb}");
-        let gb = q.download_bytes(&d) as f64 / 1e9;
+        let gb = q.download_bytes(&tv) as f64 / 1e9;
         assert!((18.0..20.5).contains(&gb), "{gb}");
     }
 
@@ -701,11 +987,72 @@ mod tests {
         assert_eq!(resolve("1").unwrap().id, "qwen3.8-27b");
         assert_eq!(resolve("glm").unwrap().id, "glm-5.3-flash");
         assert_eq!(resolve("MiMo-V2.6-Flash").unwrap().id, "mimo-v2.6-flash");
-        assert!(resolve("6").is_none());
+        assert_eq!(resolve("6").unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(resolve("ds").unwrap().id, "deepseek-v4.1-flash");
+        assert_eq!(resolve("7").unwrap().id, "qwen4-35b-a3b");
+        assert_eq!(resolve("qwen4").unwrap().id, "qwen4-35b-a3b");
+        assert!(resolve("8").is_none());
         assert!(resolve("0").is_none());
         let l = parse_list("1, laguna 1").unwrap();
         assert_eq!(l.len(), 2);
-        assert_eq!(parse_list("all").unwrap().len(), 5);
+        assert_eq!(parse_list("all").unwrap().len(), 7);
         assert!(parse_list("llama").is_err());
+    }
+
+    #[test]
+    fn flash_next_vision_projector_is_pinned_and_default() {
+        let m = get("qwen3.8-flash-next").unwrap();
+        let v = m
+            .file(Role::Vision)
+            .expect("Flash-Next has a vision projector");
+        assert_eq!(v.local_name(), "mmproj-BF16.gguf");
+        assert_eq!(v.size, 907_542_944);
+        assert_eq!(
+            v.sha256,
+            "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355"
+        );
+        assert_eq!(v.revision(), "766911a6b7369840a91dbcd95f9f997acaab6cd6");
+        let d = Choices::default();
+        assert!(m.selected_files(&d).iter().any(|f| f.role == Role::Vision));
+        let off = Choices { vision: false, ..d };
+        assert!(!m
+            .selected_files(&off)
+            .iter()
+            .any(|f| f.role == Role::Vision));
+        assert_eq!(m.download_bytes(&d) - m.download_bytes(&off), 907_542_944);
+        // Flash-Next, the 27B and Qwen4-35B-A3B have one
+        let with: Vec<&str> = MODELS
+            .iter()
+            .filter(|m| m.has_role(Role::Vision))
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            with,
+            vec!["qwen3.8-27b", "qwen3.8-flash-next", "qwen4-35b-a3b"]
+        );
+        let q4 = get("qwen4-35b-a3b").unwrap().file(Role::Vision).unwrap();
+        assert_eq!(
+            (q4.size, q4.sha256),
+            (
+                902_822_144,
+                "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+            )
+        );
+        assert_eq!(q4.revision(), "85a51187d937d87d799be9a10fa30732ee31432c");
+        let q = get("qwen3.8-27b").unwrap().file(Role::Vision).unwrap();
+        assert_eq!(
+            (q.size, q.sha256),
+            (
+                931_146_432,
+                "83ee4f4f205fa514161778c41df1ea14144faa0f713510893b63c2395f5c2d53"
+            )
+        );
+        assert_eq!(q.revision(), "4ca720788d1e01f1bff70c033e0d0028fd02e502");
+        // an install saved before 2.0 (no `vision` key) reads as vision on
+        let old: Choices = serde_json::from_str(
+            r#"{"drafters":true,"w4i":true,"w4i_fast":false,"opt_drafter":false}"#,
+        )
+        .unwrap();
+        assert!(old.vision);
     }
 }

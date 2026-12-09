@@ -54,6 +54,11 @@ namespace strata::core {
 /// Configure before session capture; captured graphs retain the selected implementation.
 /// Does not change GR, PLE or the shared expert's scalar gate.
 void layer_set_native_bf16(bool enabled);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-mtp: whether the BF16 projections (the router among them) run bf16_gemv_fp32_mmvf
+bool layer_native_bf16();
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 // Diagnostic vector-attention adapter; configure before capture, context <=256.
 void layer_set_native_flash_attn_short(bool enabled);
 
@@ -327,6 +332,12 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-prefill HWM zero: as qsa_state_zero, but an identity-mapped (mode 0) K/V pool is cleared only over its first
+/// ceil(cells / page_size) pages (the pages a sequence can have written since the last clear: the rest are still zero, so the
+/// memory ends identical to a full clear); cells < 0, or another mode: the full clear
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream, int64_t cells);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

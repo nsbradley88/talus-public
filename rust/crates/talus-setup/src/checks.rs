@@ -692,6 +692,48 @@ pub fn check_binaries(paths: &Paths) -> Check {
     }
 }
 
+/// Talus 2.0: the second-geometry programs (`bin/<dir>/`, [`manifest::GEOMETRY_DIRS`]) of the models that need them.
+/// None when no such model is installed, so other installs see no new check.
+pub fn check_geometry_binaries(
+    paths: &Paths,
+    models: &[&'static manifest::ModelInstall],
+) -> Option<Check> {
+    let dirs: Vec<(&str, &str)> = models
+        .iter()
+        .filter_map(|m| manifest::geometry_dir(m.id).map(|d| (m.id, d)))
+        .collect();
+    if dirs.is_empty() {
+        return None;
+    }
+    let bin = paths.bin();
+    let mut missing = Vec::new();
+    for (_, d) in &dirs {
+        for f in ["talus-cli", "libtalus_kernels.so", "hip"] {
+            if !bin.join(d).join(f).exists() {
+                missing.push(format!("{d}/{f}"));
+            }
+        }
+    }
+    let ids: Vec<&str> = dirs.iter().map(|(m, _)| *m).collect();
+    Some(if missing.is_empty() {
+        Check::new(
+            "binaries-geometry",
+            "Model-specific engine builds",
+            Verdict::Pass,
+            format!("{} in {}", ids.join(", "), paths.tilde(&bin)),
+        )
+    } else {
+        Check::new(
+            "binaries-geometry",
+            "Model-specific engine builds",
+            Verdict::Fail,
+            format!("{} needs, missing in {}: {}", ids.join(", "), paths.tilde(&bin), missing.join(", ")),
+        )
+        .advice("Install the prebuilt release again, or build from source without TALUS_QWEN4_GEOMETRY=0.")
+        .fix(Fix::Rebuild)
+    })
+}
+
 /// hipBLASLt's version number as `hipblasLtGetVersion` reports it (major * 100000 + minor * 100 + patch, e.g. 1.5.0
 /// -> 100500), read from the SDK's `include/hipblaslt/hipblaslt-version.h`, else from `lib/libhipblaslt.so.X.Y.Z`.
 pub fn hipblaslt_version(root: &Path) -> Option<u32> {
@@ -947,7 +989,7 @@ pub fn check_model_files(m: &manifest::ModelInstall, st: &SetupState, deep: bool
 }
 
 pub fn check_prep(m: &manifest::ModelInstall, st: &SetupState) -> Option<Check> {
-    if m.prep != Prep::FlashNextPack {
+    if m.prep == Prep::None {
         return None;
     }
     let dir = st.model_dir(m.id);
@@ -960,14 +1002,52 @@ pub fn check_prep(m: &manifest::ModelInstall, st: &SetupState) -> Option<Check> 
     if c.drafters && !config::flash_next_mtp(&dir).join("rt/experts.bin").exists() {
         missing.push("MTP draft layer");
     }
+    if m.prep == Prep::Qwen4Pack
+        && c.drafters
+        && !crate::prepare::qwen4_head_state(&config::flash_next_mtp(&dir).join("rt")).native
+    {
+        missing.push("native drafter experts (experts.native.*)");
+    }
+    if m.prep == Prep::Qwen4Pack
+        && pack.join("tokenizer/token_type.json").exists()
+        && !crate::prepare::qwen4_markers_ok(&pack)
+    {
+        missing
+            .push("pack tokenizer with the reasoning / tool-call markers (built before the fix)");
+    }
+    let stale_markers = m.prep == Prep::Qwen4Pack
+        && pack.join("tokenizer/token_type.json").exists()
+        && !crate::prepare::qwen4_markers_ok(&pack);
     let title = format!("{} preparation", m.spec().name);
     Some(if missing.is_empty() {
-        Check::new(
-            &format!("prep:{}", m.id),
-            &title,
-            Verdict::Pass,
-            "pack and draft layer ready",
-        )
+        {
+            let q4_untrained = m.prep == Prep::Qwen4Pack
+                && c.drafters
+                && !crate::prepare::qwen4_head_state(&config::flash_next_mtp(&dir).join("rt"))
+                    .trained;
+            if q4_untrained {
+                let why = if m.files.iter().any(|f| {
+                    f.role == manifest::Role::Drafter && f.revision() == manifest::UNPUBLISHED
+                }) {
+                    "not published yet"
+                } else {
+                    "not downloaded or not verified"
+                };
+                Check::new(
+                    &format!("prep:{}", m.id),
+                    &title,
+                    Verdict::Info,
+                    format!("pack and draft layer ready; trained drafter not installed ({why}): untrained head, exact output, slower chat and code"),
+                )
+            } else {
+                Check::new(
+                    &format!("prep:{}", m.id),
+                    &title,
+                    Verdict::Pass,
+                    "pack and draft layer ready",
+                )
+            }
+        }
     } else {
         Check::new(
             &format!("prep:{}", m.id),
@@ -975,9 +1055,121 @@ pub fn check_prep(m: &manifest::ModelInstall, st: &SetupState) -> Option<Check> 
             Verdict::Fail,
             format!("not built: {}", missing.join(", ")),
         )
+        .advice(if stale_markers {
+            crate::prepare::QWEN4_REEXPORT_HINT
+        } else {
+            "Run `talus doctor --fix` to prepare it."
+        })
         .fix(Fix::Prepare {
             model: m.id.to_string(),
         })
+    })
+}
+
+/// The Qwen4 defaults the engine reported at its last start (`log`). Matches only the stable phrases of the banners
+/// (apply_qwen4_prefill_defaults, prefill.cpp), never the switch count or list (RC 79ee1e092 prints "10 switches" and
+/// repeats the numerics names in the C3 line; the next lib prints 8): "Qwen4 prompt path C3 on by default",
+/// "Qwen4 prompt path: the reference path", "Qwen4 numerics on by default", and after the first prompt
+/// "PLE prompt block:". None when the log has no prompt-path banner.
+pub fn qwen4_banners(log: &str) -> Option<String> {
+    let path = log
+        .lines()
+        .rev()
+        .find(|l| l.contains("Qwen4 prompt path"))?;
+    let mut out = if path.contains("Qwen4 prompt path C3 on by default") {
+        "C3, the engine's default (engine banner)".to_string()
+    } else if path.contains("Qwen4 prompt path: the reference path") {
+        "reference (engine banner)".to_string()
+    } else {
+        format!("engine banner: {}", path.trim())
+    };
+    if log
+        .lines()
+        .any(|l| l.contains("Qwen4 numerics on by default"))
+    {
+        out += "; Qwen4 numerics on by default";
+    }
+    if let Some(l) = log.lines().rev().find(|l| l.contains("PLE prompt block:")) {
+        let mode = if l.contains("STRATA_PLE_BATCH_EXACT=1") {
+            "batched, gated arithmetic"
+        } else if l.contains("not the gated numerics") {
+            "batched, NOT the gated numerics"
+        } else if l.contains("token by token") {
+            "token by token"
+        } else {
+            "unrecognised"
+        };
+        out += &format!("; PLE prompt block: {mode}");
+    }
+    Some(out)
+}
+
+/// Qwen4-35B-A3B: which prompt path its run config selects (C3, the shipped default, or the reference path). Info
+/// only; None for other models or without a readable run config.
+pub fn check_qwen4_prefill(m: &manifest::ModelInstall, paths: &Paths) -> Option<Check> {
+    if m.id != "qwen4-35b-a3b" {
+        return None;
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(paths.run_config(m.id)).ok()?).ok()?;
+    let env = v.get("env")?.as_object()?;
+    let on = |k: &str| env.get(k).and_then(|x| x.as_str()) == Some("1");
+    // C3 and the PLE / HC numerics are the engine's in-code Qwen4 defaults; explicit switches only override them
+    let explicit: Vec<&str> = [
+        "STRATA_PF_FUSED",
+        "STRATA_PF_FUSED_KQ",
+        "STRATA_PF_GEMM",
+        "STRATA_PF_HCDOWN",
+        "STRATA_HC_UPMIX",
+        "STRATA_Q4P_TILE_ATTN",
+        "STRATA_SELECT_WMMA",
+        "STRATA_PREFILL_STREAM_MIN",
+        "STRATA_PLE_BATCH_EXACT",
+        "STRATA_HC_Q8",
+    ]
+    .into_iter()
+    .filter(|k| env.contains_key(*k))
+    .collect();
+    // The engine's own start-up banners (apply_qwen4_prefill_defaults, qwen4_35b build on gfx1151), from the last start's
+    // log when there is one; otherwise what the run config asks for.
+    let banner = v
+        .get("log")
+        .and_then(|l| l.as_str())
+        .and_then(|l| std::fs::read_to_string(l).ok())
+        .and_then(|t| qwen4_banners(&t));
+    let mut what = match banner {
+        Some(b) => b,
+        None if on("STRATA_Q4_PREFILL_REFERENCE") => {
+            "reference (STRATA_Q4_PREFILL_REFERENCE=1; no engine log yet)".to_string()
+        }
+        None => "C3, the engine's default (no engine log yet)".to_string(),
+    };
+    if !explicit.is_empty() {
+        what += &format!("; overridden in the run config: {}", explicit.join(", "));
+    }
+    let ungated: Vec<String> = ["STRATA_PLE_BATCH_EXACT", "STRATA_HC_Q8"]
+        .iter()
+        .filter(|k| env.get(**k).and_then(|x| x.as_str()) == Some("0"))
+        .map(|k| format!("{}=0", k.trim_start_matches("STRATA_")))
+        .collect();
+    let verdict = if ungated.is_empty() {
+        Verdict::Info
+    } else {
+        Verdict::Warn
+    };
+    if !ungated.is_empty() {
+        what = format!("ungated numerics: {}; {what}", ungated.join(" "));
+    }
+    let c = Check::new(
+        &format!("prefill:{}", m.id),
+        "Qwen4-35B-A3B prompt path",
+        verdict,
+        what,
+    );
+    Some(if ungated.is_empty() {
+        c
+    } else {
+        c.advice("The quality gates ran with these numerics on; remove the =0 from the run config (talus setup writes none).")
     })
 }
 
@@ -1343,6 +1535,9 @@ pub fn run(ctx: &Ctx) -> Vec<Check> {
     .collect();
     out.push(check_system_rocm(Path::new("/"), &env, sdk.as_deref()));
     out.push(check_binaries(ctx.paths));
+    if let Some(c) = check_geometry_binaries(ctx.paths, &ctx.models) {
+        out.push(c);
+    }
     out.push(check_tuning(ctx.sys, ctx.state, ctx.paths));
     let Some(st) = ctx.state else {
         out.push(
@@ -1368,6 +1563,9 @@ pub fn run(ctx: &Ctx) -> Vec<Check> {
             out.push(c);
         }
         out.push(check_config(m, ctx.paths, st));
+        if let Some(c) = check_qwen4_prefill(m, ctx.paths) {
+            out.push(c);
+        }
     }
     let server = server_state(st.port);
     out.extend(check_memory(ctx, matches!(server, ServerState::Up(_))));
@@ -1472,6 +1670,131 @@ mod tests {
         let hw = hardware(&f, false);
         let pp = hw.iter().find(|c| c.id == "power_profile").unwrap();
         assert_eq!(pp.verdict, Verdict::Warn);
+    }
+
+    #[test]
+    fn qwen4_pack_exported_before_the_marker_fix_fails_with_a_reexport_hint() {
+        let home = crate::testutil::tempdir("doctor-q4tok");
+        let paths = Paths::under(&home);
+        let mut st = SetupState::new(&paths, home.join("src"), None);
+        let m = manifest::get("qwen4-35b-a3b").unwrap();
+        st.models.insert(
+            m.id.into(),
+            Choices {
+                drafters: false,
+                ..Default::default()
+            },
+        );
+        let tok = config::flash_next_pack(&st.model_dir(m.id)).join("tokenizer");
+        std::fs::create_dir_all(&tok).unwrap();
+        std::fs::write(tok.parent().unwrap().join("native_experts.txt"), "x").unwrap();
+        std::fs::write(tok.join("vocab.json"), "{}").unwrap();
+        // pre-fix export: the GGUF's own types, the markers CONTROL (3)
+        let mut ty = vec![1i64; 248_320];
+        for i in crate::prepare::QWEN4_MARKER_IDS {
+            ty[i] = 3;
+        }
+        std::fs::write(
+            tok.join("token_type.json"),
+            serde_json::to_string(&ty).unwrap(),
+        )
+        .unwrap();
+        let c = check_prep(m, &st).unwrap();
+        assert_eq!(c.verdict, Verdict::Fail);
+        assert!(
+            c.detail.contains("reasoning / tool-call markers"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.advice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Re-export the pack"),
+            "{:?}",
+            c.advice
+        );
+        assert_eq!(c.fixes, vec![Fix::Prepare { model: m.id.into() }]);
+        // the fixed export passes
+        for i in crate::prepare::QWEN4_MARKER_IDS {
+            ty[i] = 4;
+        }
+        std::fs::write(
+            tok.join("token_type.json"),
+            serde_json::to_string(&ty).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(check_prep(m, &st).unwrap().verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn qwen4_banners_from_the_engine_log() {
+        // RC 79ee1e092 today: "10 switches", the numerics names repeated in the C3 line
+        let today = "x\ntalus: Qwen4 numerics on by default (2 switches, as gated; =0 turns one off; a switch you set is kept): PLE_BATCH_EXACT HC_Q8\ntalus: Qwen4 prompt path C3 on by default (10 switches; STRATA_Q4_PREFILL_REFERENCE=1 for the reference path; a switch you set is kept): PLE_BATCH_EXACT HC_Q8 PF_FUSED PF_FUSED_KQ PREFILL_STREAM_MIN PF_GEMM PF_HCDOWN HC_UPMIX Q4P_TILE_ATTN SELECT_WMMA\ntalus: PLE prompt block: batched, the per-token arithmetic (STRATA_PLE_BATCH_EXACT=1)\n";
+        // the corrected lib: 8 switches, no numerics names in the C3 line
+        let fixed = "talus: Qwen4 numerics on by default (2 switches, as gated; =0 turns one off; a switch you set is kept): PLE_BATCH_EXACT HC_Q8\ntalus: Qwen4 prompt path C3 on by default (8 switches; STRATA_Q4_PREFILL_REFERENCE=1 for the reference path; a switch you set is kept): PF_FUSED PF_FUSED_KQ PREFILL_STREAM_MIN PF_GEMM PF_HCDOWN HC_UPMIX Q4P_TILE_ATTN SELECT_WMMA\n";
+        for log in [today, fixed] {
+            let r = qwen4_banners(log).unwrap();
+            assert!(r.starts_with("C3, the engine's default"), "{r}");
+            assert!(r.contains("Qwen4 numerics on by default"), "{r}");
+        }
+        assert!(qwen4_banners(today)
+            .unwrap()
+            .ends_with("PLE prompt block: batched, gated arithmetic"));
+        let rf = "talus: Qwen4 prompt path: the reference path (STRATA_Q4_PREFILL_REFERENCE=1)\ntalus: PLE prompt block: batched GEMMs over FP16/BF16-rounded rows (STRATA_PLE_BATCH_EXACT unset or 0; not the gated numerics)\n";
+        let r = qwen4_banners(rf).unwrap();
+        assert!(r.starts_with("reference"), "{r}");
+        assert!(r.contains("NOT the gated numerics"), "{r}");
+        assert!(qwen4_banners("no banners here").is_none());
+    }
+
+    #[test]
+    fn qwen4_ungated_numerics_are_said_plainly() {
+        let home = crate::testutil::tempdir("doctor-q4num");
+        let paths = Paths::under(&home);
+        let m = manifest::get("qwen4-35b-a3b").unwrap();
+        let p = paths.run_config(m.id);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"env": {"STRATA_PLE_BATCH_EXACT": "0"}, "args": []}"#,
+        )
+        .unwrap();
+        let c = check_qwen4_prefill(m, &paths).unwrap();
+        assert_eq!(c.verdict, Verdict::Warn);
+        assert!(
+            c.detail.starts_with("ungated numerics: PLE_BATCH_EXACT=0"),
+            "{}",
+            c.detail
+        );
+        std::fs::write(&p, r#"{"env": {}, "args": []}"#).unwrap();
+        assert_eq!(
+            check_qwen4_prefill(m, &paths).unwrap().verdict,
+            Verdict::Info
+        );
+    }
+
+    #[test]
+    fn geometry_check_only_for_models_that_need_it() {
+        let home = crate::testutil::tempdir("doctor-geom");
+        let paths = Paths::under(&home);
+        let five: Vec<&'static manifest::ModelInstall> = [
+            "qwen3.8-27b",
+            "qwen3.8-flash-next",
+            "glm-5.3-flash",
+            "mimo-v2.6-flash",
+            "laguna-s-2.1",
+            "deepseek-v4.1-flash",
+        ]
+        .iter()
+        .map(|id| manifest::get(id).unwrap())
+        .collect();
+        assert!(
+            check_geometry_binaries(&paths, &five).is_none(),
+            "no new check for the shipped models"
+        );
+        assert_eq!(manifest::geometry_dir("qwen4-35b-a3b"), Some("qwen4"));
+        assert_eq!(manifest::geometry_dir("qwen3.8-flash-next"), None);
     }
 
     #[test]

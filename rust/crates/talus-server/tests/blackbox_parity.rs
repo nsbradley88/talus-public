@@ -17,7 +17,7 @@ use talus_server::engine::{
     Engine, GenerateRequest, SamplingParams, ScriptedMockEngine, StdioSubprocessEngine,
 };
 use talus_server::json::JsonValue;
-use talus_server::server::{ServiceState, TalusServer};
+use talus_server::server::{ServerHandle, ServiceState, TalusServer};
 use talus_server::tokenizer::ByteTokenizer;
 
 fn raw_http_request(
@@ -90,6 +90,119 @@ fn parse_sse(raw: &str) -> Vec<(Option<String>, String)> {
     events
 }
 
+fn context_limited_server(ctx: usize) -> ServerHandle {
+    // Enforce the real engine's eight-token reserve and echo the received generation cap.
+    let worker = r#"
+import sys
+ctx = int(sys.argv[1])
+print(f'READY {ctx}', flush=True)
+for line in sys.stdin:
+    fields = line.split()
+    if fields[0] != 'GEN':
+        continue
+    cap = int(fields[1])
+    prompt = len(fields[-1].split(','))
+    if prompt + cap + 8 > ctx:
+        print('ERR exceeds the context', flush=True)
+        continue
+    answer = str(cap)[:cap]
+    for token in answer.encode('ascii'):
+        print(f'T {token}', flush=True)
+    print(f'DONE {len(answer)} {prompt} 1.0 1.0 stop 0 0 0', flush=True)
+"#;
+    let engine = Arc::new(
+        StdioSubprocessEngine::spawn(
+            "python3",
+            &["-u".into(), "-c".into(), worker.into(), ctx.to_string()],
+            &[],
+            ctx,
+        )
+        .unwrap(),
+    );
+    let cfg = ServerConfig {
+        port: 0,
+        ..Default::default()
+    };
+    let state = Arc::new(ServiceState::new(cfg, engine, ByteTokenizer::new()));
+    TalusServer::bind(state).unwrap().start_background()
+}
+
+#[test]
+fn rust_chat_context_budget_reserves_engine_slack() {
+    let srv = context_limited_server(262_144);
+    let chat = |srv: &ServerHandle, req: &serde_json::Value| {
+        raw_http_request(
+            srv.port(),
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(&req.to_string()),
+        )
+    };
+    let req = serde_json::json!({
+        "messages": [{"role":"user","content":"What is the weather in Tokyo?"}],
+        "enable_thinking": false,
+        "tools": [{
+            "type":"function",
+            "function": {"name":"get_weather","parameters":{"type":"object"}}
+        }],
+    });
+    let (status, _, body) = chat(&srv, &req);
+    assert_eq!(status, 200, "{body}");
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let prompt = body["usage"]["prompt_tokens"].as_u64().unwrap();
+    let expected_cap = (262_144 - prompt - 8).to_string();
+    assert_eq!(body["choices"][0]["message"]["content"], expected_cap);
+
+    // Both explicit aliases retain clamping on the same tool-bearing prompt.
+    for key in ["max_completion_tokens", "max_tokens"] {
+        let mut capped = req.clone();
+        capped[key] = 262_144.into();
+        let (status, _, body) = chat(&srv, &capped);
+        assert_eq!(status, 200, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], expected_cap);
+    }
+
+    let mut streamed = req;
+    streamed["stream"] = true.into();
+    let (status, _, body) = chat(&srv, &streamed);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("data: [DONE]"), "{body}");
+    assert!(!body.contains("server_error"), "{body}");
+
+    let srv = context_limited_server(prompt as usize + 8);
+    let (status, headers, body) = chat(&srv, &streamed);
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("context_length_exceeded"), "{body}");
+    assert!(!headers.contains("text/event-stream"), "{headers}");
+    assert!(!body.contains("data: [DONE]"), "{body}");
+}
+
+#[test]
+fn rust_completion_context_budget_keeps_prefill_only_at_boundary() {
+    let srv = context_limited_server(11);
+    for path in ["/completion", "/v1/completions"] {
+        let post = |body: &str| raw_http_request(srv.port(), "POST", path, &[], Some(body));
+        let (status, _, body) = post(r#"{"prompt":[97,98]}"#);
+        assert_eq!(status, 200, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let text = if path == "/completion" {
+            &body["content"]
+        } else {
+            &body["choices"][0]["text"]
+        };
+        assert_eq!(text, "1");
+
+        let (status, _, body) = post(r#"{"prompt":[97,98,99],"n_predict":0}"#);
+        assert_eq!(status, 200, "{body}");
+        let (status, headers, body) = post(r#"{"prompt":[97,98,99],"stream":true}"#);
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("context_length_exceeded"), "{body}");
+        assert!(!headers.contains("text/event-stream"), "{headers}");
+    }
+}
+
 #[test]
 fn test_blackbox_all_12_endpoint_checks_in_process() {
     let tok = ByteTokenizer::new();
@@ -117,6 +230,7 @@ fn test_blackbox_all_12_endpoint_checks_in_process() {
         port: 0,
         model_name: "qwen3.8-27b".to_string(),
         model_aliases: vec!["qwen27".to_string()],
+        n_parallel: 4,
         slot_save_path: scratch_slots.to_string_lossy().to_string(),
         ..Default::default()
     };
@@ -154,12 +268,21 @@ fn test_blackbox_all_12_endpoint_checks_in_process() {
     let props = JsonValue::parse(&body).unwrap();
     assert!(props.get("default_generation_settings").is_some());
     assert!(props.get_str("chat_template").is_some());
+    assert_eq!(props.get_usize("total_slots"), Some(1));
+    assert_eq!(
+        props
+            .get("hip_Runtime_tuning")
+            .and_then(|tuning| tuning.get_usize("n_parallel")),
+        Some(1)
+    );
 
     // 4. /slots
     let (st, _, body) = raw_http_request(port, "GET", "/slots", &[], None);
     assert_eq!(st, 200);
     let slots = JsonValue::parse(&body).unwrap();
-    assert_eq!(slots.as_array().unwrap().len(), 1);
+    let slots = slots.as_array().unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].get_usize("id"), Some(0));
     let (st_bad_slot, _, _) = raw_http_request(
         port,
         "POST",
@@ -488,6 +611,7 @@ for line in sys.stdin:
 
     let req = GenerateRequest {
         prompt_ids: vec![1, 2, 3, 4, 5],
+        images: None,
         max_new_tokens: 16,
         sampling: SamplingParams::default(),
         stop_tokens: vec![],
@@ -523,6 +647,20 @@ fn test_dual_server_python_and_rust_parity_suite() {
     let bin_path = PathBuf::from(env!("CARGO_BIN_EXE_talus-server"));
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script_path = manifest_dir.join("tests").join("run_dual_server_parity.py");
+
+    // python3 with jinja2 is required, not optional (serve/server.py renders chat templates with it): say so instead of
+    // failing on a Python traceback. TALUS_SKIP_PY_PARITY=1 skips the test on purpose, loudly.
+    let have_jinja2 = Command::new("python3")
+        .args(["-c", "import jinja2"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !have_jinja2 {
+        if std::env::var("TALUS_SKIP_PY_PARITY").is_ok_and(|v| v == "1") {
+            eprintln!("SKIPPED (TALUS_SKIP_PY_PARITY=1): needs python3 with jinja2");
+            return;
+        }
+        panic!("the Python/Rust server parity test needs python3 with the jinja2 module (Debian/Ubuntu: python3-jinja2; or set TALUS_SKIP_PY_PARITY=1 to skip on purpose)");
+    }
 
     let output = Command::new("python3")
         .arg(&script_path)

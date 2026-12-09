@@ -103,8 +103,8 @@ pub struct Q8p {
     pub sw: bool,
 }
 /// Lever-4 opt-in pieces (=1): the mHC y copies (GLM_Q8P_Y, + routed rows unless GLM_Q8P_YR=0) and the SwiGLU piece
-/// (GLM_Q8P_SW). Exact, default off (slower than the separate quantize at T512 in pg-glmq8p-bench1). The 11-09 GPU
-/// memory fault in the y path (shared-expert rows read from the TMAX-row sh_out) is fixed  ).
+/// (GLM_Q8P_SW). Exact, default off (slower than the separate quantize at T512). The 11-09 GPU
+/// memory fault in the y path (shared-expert rows read from the TMAX-row sh_out) is fixed.
 impl Q8p {
     fn from_env() -> Self {
         Self::from_lookup(|k| std::env::var(k).ok())

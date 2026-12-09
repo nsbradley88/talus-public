@@ -9,6 +9,7 @@ pub mod energy;
 pub mod engine;
 pub mod fingerprint;
 pub mod frontend;
+pub mod gguf_meta;
 pub mod heap;
 pub mod json;
 pub mod logprobs;
@@ -16,13 +17,21 @@ pub mod prometheus;
 pub mod responses;
 pub mod server;
 pub mod tokenizer;
+mod tool_plan;
+pub mod vision;
 
 pub use config::{ServerConfig, DEFERRED_FEATURES, DROPPED_FEATURES};
+#[cfg(feature = "mixed_batch")]
+pub use engine::SlotInfo;
 pub use engine::{
     Engine, EngineError, EngineTimings, GenerateRequest, SamplingParams, ScorePosition,
     ScoreRequest, ScoreResult, ScriptedMockEngine, StdioSubprocessEngine, TokenLogprob,
 };
 pub use json::JsonValue;
+#[cfg(feature = "mixed_batch")]
+pub use server::engine_launch;
+#[cfg(feature = "mixed_batch")]
+pub use server::experimental_batch_refusal;
 pub use server::{slot_filename_problem, ServerHandle, ServiceState, TalusServer};
 pub use tokenizer::{ByteTokenizer, Detokenizer, StopMatcher};
 

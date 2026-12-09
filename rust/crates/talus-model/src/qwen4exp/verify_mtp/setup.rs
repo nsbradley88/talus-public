@@ -1035,6 +1035,10 @@ unsafe fn mtp_load(f: &R2vFfi, mtp: *mut c_void, window: i64) -> Result<bool, St
         let mut off = 0u64;
         while off < ex_bytes {
             let n = (chunk.len() as u64).min(ex_bytes - off) as usize;
+            #[cfg(feature = "qwen4_35b")]
+            file.read_exact(&mut chunk[..n])
+                .map_err(|_| format!("mtp: experts.bin is truncated (expected {} B = {} x {})", ex_bytes, fa.n_expert, fa.expert_blob))?;
+            #[cfg(not(feature = "qwen4_35b"))]
             file.read_exact(&mut chunk[..n])
                 .map_err(|_| "mtp: experts.bin is truncated".to_string())?;
             hipMemcpy(

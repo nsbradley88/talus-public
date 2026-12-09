@@ -10,6 +10,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn sh(dir: &Path, cmd: &str) -> String {
+    sh_raw(dir, cmd).trim().to_string()
+}
+
+/// `sh` without the trim: the command's stdout byte for byte (as far as it is UTF-8).
+fn sh_raw(dir: &Path, cmd: &str) -> String {
     let o = Command::new("bash")
         .arg("-c")
         .arg(cmd)
@@ -26,7 +31,7 @@ fn sh(dir: &Path, cmd: &str) -> String {
         "{cmd}: {}",
         String::from_utf8_lossy(&o.stderr)
     );
-    String::from_utf8_lossy(&o.stdout).trim().to_string()
+    String::from_utf8_lossy(&o.stdout).to_string()
 }
 
 pub struct Fixture {
@@ -211,7 +216,10 @@ impl Runtime for LocalRuntime {
         let sitepkg_out = sh(
             w,
             &format!(
-                "python3 -I {} flask flask {} --paths {}:{} --roots {}",
+                // -B: the scan imports the module from the repository; without it Python leaves
+                // flask/__pycache__/*.pyc there, `git add -A` puts it in the agent's patch as a binary hunk, and the
+                // evaluation can import that stale bytecode instead of the patched source
+                "python3 -I -B {} flask flask {} --paths {}:{} --roots {}",
                 scan.display(),
                 repo.display(),
                 site.display(),
@@ -264,12 +272,10 @@ impl Runtime for LocalRuntime {
         } else {
             json!({"part": {"type": "tool", "tool": "edit", "state": {"input": {"filePath": repo.join("flask/__init__.py")}}}}).to_string()
         };
-        let patch = sh(&repo, "git add -A && git diff --cached --binary HEAD");
-        let patch = if patch.is_empty() {
-            patch
-        } else {
-            patch + "\n"
-        };
+        // the patch as git wrote it: a binary hunk ends with an empty line, and `sh`'s trim took that line away, so a
+        // patch whose last hunk is binary failed `git apply` with "corrupt binary patch" (talus-public PR #17 report;
+        // the binary file there was Python bytecode from the scan step, which now runs with -B)
+        let patch = sh_raw(&repo, "git add -A && git diff --cached --binary HEAD");
         for (f, body) in [
             ("head", &head),
             ("patch.diff", &patch),
@@ -359,7 +365,7 @@ socket.socket.connect = _connect
             &format!("git checkout -q {} -- tests", inst.base_commit),
         );
         sh(&d, "git apply tp.patch");
-        let out = sh(&d, &format!("python3 -I -c \"import sys; sys.path.insert(0, '{}'); import tbnethook; sys.path.insert(0, '.'); import flask; ok = flask.x == 2; print(('PASSED' if ok else 'FAILED') + ' tests/test_m.py::test_fix'); print('PASSED tests/test_m.py::test_old'); sys.exit(0 if ok else 1)\" || true", hook.display()));
+        let out = sh(&d, &format!("python3 -I -B -c \"import sys; sys.path.insert(0, '{}'); import tbnethook; sys.path.insert(0, '.'); import flask; ok = flask.x == 2; print(('PASSED' if ok else 'FAILED') + ' tests/test_m.py::test_fix'); print('PASSED tests/test_m.py::test_old'); sys.exit(0 if ok else 1)\" || true", hook.display()));
         let code = if out.contains("FAILED") { 1 } else { 0 };
         let ev = super::egress::parse(
             "allow",

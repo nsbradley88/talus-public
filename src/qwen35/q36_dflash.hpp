@@ -35,6 +35,12 @@ int attn_chunks(int window);
 size_t attn_scratch_floats(int heads, int hd, int window);
 void block_attn(const float* q, const float* kring, const float* vring, const int32_t* pos, int heads, int heads_kv,
                 int hd, int ring, int window, float scale, float* part, float* out, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// block_attn with a further lower bound *lo_pos on the visible positions (the ring's oldest valid position)
+void block_attn_lo(const float* q, const float* kring, const float* vring, const int32_t* pos, const int32_t* lo_pos,
+                   int heads, int heads_kv, int hd, int ring, int window, float scale, float* part, float* out,
+                   void* stream);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 /// block_attn for a block of `rows` rows (1 .. 16): queries q [rows][heads][hd] at positions *pos .. *pos + rows - 1
 /// over the ring cells of positions max(0, *pos - window + 1) .. *pos + rows - 1, the same visibility rule.  rows = 8
 /// gives block_attn's result.  attn_rows_ok: whether the shape is one the kernel handles (heads = 4 * heads_kv,
@@ -66,5 +72,13 @@ void select_chain(const int32_t* cand, const float* unary, const float* gate, co
 void select_chain_q(const int32_t* cand, const float* unary, const float* gate, const void* pred, const void* succ,
                     const int32_t* anchor, int32_t* out, float* score, float* q, const float* tau, const uint32_t* seed,
                     const uint32_t* ctr, int n, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// Same selector walk with raw BF16 [vocab, 256] codebooks (e.g. Qwen4-35B-A3B-DFlash2).
+void select_chain_bf16(const int32_t* cand, const float* unary, const float* gate, const uint16_t* pred,
+                       const uint16_t* succ, const int32_t* anchor, int32_t* out, float* score, int n, void* stream);
+void select_chain_q_bf16(const int32_t* cand, const float* unary, const float* gate, const uint16_t* pred,
+                         const uint16_t* succ, const int32_t* anchor, int32_t* out, float* score, float* q,
+                         const float* tau, const uint32_t* seed, const uint32_t* ctr, int n, void* stream);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 }  // namespace talus::q36::dflash

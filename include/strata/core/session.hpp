@@ -77,6 +77,11 @@ struct SessionState {
     // DRIVER, once per token**, because the hash is a function of the sequence and not of a layer.
     int32_t ple_prev[2] = {-1, -1};
     int32_t ple_token = -1;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-prefill HWM zero (STRATA_Q4_KV_HWM=1, set by the serve loop): a bound on the K/V cells written since the last
+    /// session_zero; session_zero clears only those (identity-mapped pools); -1 = unknown: the full clear
+    int64_t kv_zero_cells = -1;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
     /// reading fails ggml's own assert (`ple_layer_xcheck.cpp` L79-83).

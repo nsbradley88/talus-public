@@ -30,6 +30,21 @@ echo "== kernels: build.sh (gfx1151, ROCm $ROCM_VERSION, -j $JOBS)"
 SO=/src/build/libtalus_kernels.so
 patchelf --set-rpath "$RPATH_REL" "$SO"
 
+# ---- 1b. (2.0) Qwen4-35B-A3B geometry: the qwen4exp data plane is compiled for one model shape per build
+# (CMake STRATA_GEOMETRY, cargo feature qwen4_35b), so a source tree that has the switch gets a second kernel library and
+# talus-cli, shipped under bin/qwen4/. The default (Flash-Next) build above is unchanged; a tree without the switch
+# builds exactly as before.
+Q4=0
+if grep -q 'STRATA_GEOMETRY' /src/CMakeLists.txt && grep -q '^qwen4_35b *=' /src/rust/crates/talus-cli/Cargo.toml; then Q4=1; fi
+RPATH_Q4='$ORIGIN/../../rocm-sdk/lib:/opt/rocm/lib'
+if [ $Q4 = 1 ]; then
+  echo "== kernels: build.sh, geometry qwen4_35b (bin/qwen4/)"
+  ( cd /src && ROCM_SDK=$SDK BUILD=/src/build-qwen4 TARGETS=talus_kernels JOBS=$JOBS \
+      CMAKE_EXTRA="-DSTRATA_GGML_DIR=/ggml -DSTRATA_GGML_MARCH=$GGML_MARCH -DCMAKE_SKIP_RPATH=ON -DSTRATA_GEOMETRY=qwen4_35b" ./build.sh )
+  SO_Q4=/src/build-qwen4/libtalus_kernels.so
+  patchelf --set-rpath "$RPATH_Q4" "$SO_Q4"
+fi
+
 # ---- 2. Rust programs (dlopen libamdhip64 / libtalus_kernels at run time: no ROCm at link time)
 BINS="talus-cli talus-server talus-tui"
 PKGS="-p talus-cli -p talus-server -p talus-tui"
@@ -39,16 +54,39 @@ export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f' -C "link-arg=-Wl,-rpath,$RPATH
   --remap-path-prefix=/src=/talus --remap-path-prefix=/cargo/registry/src=/crates | sed 's/\x1f$//')"
 export CARGO_PROFILE_RELEASE_STRIP=debuginfo CARGO_INCREMENTAL=0
 ( cd /src/rust && cargo build --release --locked --offline $PKGS )
+if [ $Q4 = 1 ]; then
+  echo "== rust: talus-cli --features qwen4_35b (own target dir, so the default programs above are untouched)"
+  ( cd /src/rust && CARGO_TARGET_DIR=/src/rust/target-qwen4 \
+      CARGO_ENCODED_RUSTFLAGS="$(printf '%s\x1f' -C "link-arg=-Wl,-rpath,$RPATH_Q4" \
+        --remap-path-prefix=/src=/talus --remap-path-prefix=/cargo/registry/src=/crates | sed 's/\x1f$//')" \
+      cargo build --release --locked --offline -p talus-cli --features qwen4_35b )
+fi
+# talus-server is ONE program for every model, model 7 included: when the tree gates the Qwen4 tokenizer arm behind a
+# talus-server feature, bin/talus-server is built with it (own cargo run and target dir, default RUNPATH), so it can serve
+# Qwen4 while the Flash-Next-default talus-cli above stays without it. Trees without that feature: unchanged.
+SRV_DIR=/src/rust/target
+if [ $Q4 = 1 ] && sed -n '/^\[features\]/,/^\[/p' /src/rust/crates/talus-server/Cargo.toml | grep -q '^qwen4_35b *='; then
+  echo "== rust: talus-server --features qwen4_35b (the shared server must tokenize Qwen4 prompts)"
+  ( cd /src/rust && CARGO_TARGET_DIR=/src/rust/target-srv cargo build --release --locked --offline -p talus-server --features qwen4_35b )
+  SRV_DIR=/src/rust/target-srv
+fi
 
 # ---- 3. stage
 ST=/tmp/stage/$PKG; rm -rf /tmp/stage; mkdir -p $ST/bin $ST/licenses
 for b in $BINS; do install -m 0755 /src/rust/target/release/$b $ST/bin/$b; done
+install -m 0755 $SRV_DIR/release/talus-server $ST/bin/talus-server
 install -m 0755 "$SO" $ST/bin/libtalus_kernels.so
 # hipBLASLt prefill tuning tables (talus#50): next to the kernel library, where it finds them without
 # STRATA_HIPBLASLT_TUNING (bin/hip/<arch>-hipblaslt-<hipBLASLt version>.txt; src/prefill/hipblaslt_tuning.hpp)
 mkdir -p $ST/bin/hip
 for t in /src/tools/hip/*-hipblaslt-*.txt; do install -m 0644 "$t" $ST/bin/hip/; done
 [ -f $ST/bin/hip/gfx1151-hipblaslt-100500.txt ] || { echo "no gfx1151 hipBLASLt table staged" >&2; exit 1; }
+if [ $Q4 = 1 ]; then   # the Qwen4 pair: talus-cli loads the kernel library next to itself, the library its tables from hip/
+  mkdir -p $ST/bin/qwen4/hip
+  install -m 0755 /src/rust/target-qwen4/release/talus-cli $ST/bin/qwen4/talus-cli
+  install -m 0755 "$SO_Q4" $ST/bin/qwen4/libtalus_kernels.so
+  for t in $ST/bin/hip/*-hipblaslt-*.txt; do install -m 0644 "$t" $ST/bin/qwen4/hip/; done
+fi
 # Flash-Next's data files and preparation tools at their source-tree paths under the prefix (talus setup takes them
 # from there; scripts/release/side-files.txt is the list)
 grep -v '^[[:space:]]*#' /src/scripts/release/side-files.txt | grep . | while read -r f; do

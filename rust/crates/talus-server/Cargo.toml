@@ -13,10 +13,18 @@ path = "src/lib.rs"
 name = "talus-server"
 path = "src/main.rs"
 
+[features]
+# Qwen4-35B-A3B tokenizer (the "qwen4" pre-tokenizer); pairs with talus-cli's qwen4_35b
+qwen4_35b = ["talus-text/qwen4_35b", "mixed_batch"]
+# T21-U50 multi-slot (--batch) serving, compiled only into the Qwen4 server; still off at run time unless the run config
+# sets "experimental_batch": true (or a batch flag is given). Default talus-cli / server builds keep the pre-T21-U50 code.
+mixed_batch = []
+
 [dependencies]
 talus-core-api = { path = "../talus-core-api" }
 talus-text = { path = "../talus-text" }
 talus-presets = { path = "../talus-presets" }
+talus-vision = { path = "../talus-vision", features = ["decode"] }
 serde_json = "1"
 sha2 = "0.10"
 

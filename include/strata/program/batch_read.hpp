@@ -20,9 +20,16 @@ namespace strata::program {
 /// whole prompt, and the long prompt then held its slot: "ERR BGEN: no such free slot" for the request that should
 /// have taken over).
 inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool beside_slots, int64_t chunk,
+#if !defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50: other geometries keep the base code
                                 int64_t chunks_per_piece) {
+#else   // T21-U50
+                                int64_t chunks_per_piece, int64_t prefill_slice = 0) {
+#endif  // T21-U50
     if (!batch || piped) return 0;
     chunk = std::max<int64_t>(chunk, 1);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)   // T21-U50
+    if (prefill_slice > 0) chunk = std::min(chunk, prefill_slice);
+#endif  // T21-U50
     if (!layer_split || beside_slots) return chunk;
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }

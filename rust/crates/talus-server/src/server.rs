@@ -7,8 +7,9 @@ use crate::engine::{
     StdioSubprocessEngine,
 };
 use crate::frontend::{
-    anthropic_to_messages, forced_call, openai_to_messages, render_chat_prompt, tool_choice_of,
-    unmark_think_literals, Event, EventKind, OutputParser, ParserState,
+    anthropic_to_messages_with_effort, forced_call, openai_to_messages_with_effort,
+    render_chat_prompt, tool_choice_of, unmark_think_literals, Event, EventKind, OutputParser,
+    ParserState,
 };
 use crate::json::{next_hex_id, unix_timestamp_secs, JsonValue};
 use crate::prometheus::{
@@ -63,6 +64,8 @@ pub struct ServiceState {
     pub engine: Arc<dyn Engine>,
     pub tokenizer: ByteTokenizer,
     pub chat_template: Option<Arc<talus_text::ChatTemplate>>,
+    /// Opt-in native HIP vision preprocessor (image marker expansion + bounded RGB LRU cache).
+    pub vision: Option<Arc<crate::vision::VisionEncoder>>,
     pub literal_tags: Vec<(String, String)>,
     pub metrics: Mutex<MetricsState>,
     pub shared_defaults: Mutex<JsonValue>,
@@ -87,11 +90,85 @@ pub struct ServiceState {
     pub open_connections: AtomicUsize,
 }
 
+/// T21-U50 guard (lead ruling 2026-12-08): `experimental_batch` (set by the run config key or implied by any batch flag on the
+/// command line) is refused unless the engine is the Qwen4-35B-A3B build, i.e. its directory is named `qwen4`
+/// (`<...>/bin/qwen4/talus-cli`, as the tarball ships it and `talus setup` writes it; the same test the vision block uses).
+/// Multi-slot serving was verified only with that engine; for another model the server would start that model's engine
+/// with `--batch N` behind the new server path, untested. `None` = allowed (batching off, a mock engine, or the Qwen4 build).
+#[cfg(feature = "mixed_batch")]
+pub fn experimental_batch_refusal(config: &ServerConfig) -> Option<String> {
+    if !config.experimental_batch || config.mock_mode {
+        return None;
+    }
+    let exe = config.exe_path.as_deref()?;
+    let qwen4 = exe
+        .parent()
+        .and_then(|d| d.file_name())
+        .is_some_and(|n| n == "qwen4");
+    if qwen4 {
+        return None;
+    }
+    Some(format!(
+        "experimental_batch (several clients in one engine batch) is supported only with the Qwen4-35B-A3B engine \
+         (bin/qwen4/talus-cli); this config's engine is {}. Remove \"experimental_batch\" from the run config (and \
+         --parallel / -np / --batch / --slots / --batch-mtp / --batch-prefill-slice from the command line)",
+        exe.display()
+    ))
+}
+
+/// The engine's command-line arguments and environment for a run config: the config's own, plus `--model` when no model
+/// argument is given, plus (only with `experimental_batch`, T21-U50) `--batch N` / `--batch-mtp` /
+/// `STRATA_BATCH_PREFILL_SLICE`. Without `experimental_batch` this is exactly what the server ran before T21-U50.
+#[cfg(feature = "mixed_batch")]
+pub fn engine_launch(config: &ServerConfig) -> (Vec<String>, Vec<(String, String)>) {
+    let mut args = config.engine_args.clone();
+    let mut env = config.engine_env.clone();
+    let has_model_arg = args
+        .iter()
+        .any(|a| a == "--model" || a == "-m" || a == "--native" || a == "--pack");
+    if !has_model_arg && !config.model_path.is_empty() {
+        args.insert(0, config.model_path.clone());
+        args.insert(0, "--model".to_string());
+    }
+    if config.experimental_batch {
+        if config.n_parallel > 1 && !args.iter().any(|a| a == "--batch" || a == "--slots") {
+            args.push("--batch".to_string());
+            args.push(config.n_parallel.to_string());
+        }
+        if config.batch_mtp && !args.iter().any(|a| a == "--batch-mtp") {
+            args.push("--batch-mtp".to_string());
+        }
+        if let Some(slice) = config.batch_prefill_slice {
+            if !env.iter().any(|(k, _)| k == "STRATA_BATCH_PREFILL_SLICE") {
+                env.push(("STRATA_BATCH_PREFILL_SLICE".to_string(), slice.to_string()));
+            }
+        }
+    }
+    (args, env)
+}
+
 impl ServiceState {
+    /// DeepSeek V4.x chat semantics (see [`crate::frontend::is_ds41_template`]).
+    fn ds41_dialect(&self) -> bool {
+        self.chat_template
+            .as_ref()
+            .is_some_and(|t| crate::frontend::is_ds41_template(&t.source))
+    }
+
+    /// Effort semantics of the loaded chat template (see [`crate::frontend::EffortDialect`]).
+    fn effort_dialect(&self) -> crate::frontend::EffortDialect {
+        self.chat_template
+            .as_ref()
+            .map_or(crate::frontend::EffortDialect::Generic, |t| {
+                crate::frontend::EffortDialect::of_template(&t.source)
+            })
+    }
+
     pub fn new(config: ServerConfig, engine: Arc<dyn Engine>, tokenizer: ByteTokenizer) -> Self {
         let literal_tags = talus_text::literal_tags(tokenizer.control_tokens());
         let control = crate::control::ControlState::new(config.control_dir.clone());
         let fingerprint = Arc::new(crate::fingerprint::Fingerprint::new(&config));
+        let vision = config.vision.clone().map(crate::vision::VisionEncoder::new);
         let http_limits = HttpLimits {
             max_connections: config.max_connections.max(1),
             ..HttpLimits::default()
@@ -101,6 +178,7 @@ impl ServiceState {
             engine,
             tokenizer,
             chat_template: None,
+            vision,
             literal_tags,
             metrics: Mutex::new(MetricsState::default()),
             shared_defaults: Mutex::new(JsonValue::empty_obj()),
@@ -122,6 +200,24 @@ impl ServiceState {
 
     pub fn from_config(config: ServerConfig) -> Result<Self, String> {
         let real_engine = config.exe_path.is_some() && !config.mock_mode;
+        // T21-U50 guard: multi-slot serving only with the Qwen4-35B-A3B engine build, the only one it was tested with
+        #[cfg(feature = "mixed_batch")]
+        if let Some(msg) = experimental_batch_refusal(&config) {
+            eprintln!("[talus-server] error: {msg}");
+            return Err(msg);
+        }
+        // another model's projector: refuse here, with both widths, instead of starting an engine that then has no
+        // usable image encoder and fails every picture request
+        if real_engine {
+            if let (Some(v), Some(model)) = (
+                config.vision.as_ref(),
+                crate::gguf_meta::model_gguf(&config.engine_args, &config.model_path),
+            ) {
+                if let Some(msg) = crate::gguf_meta::projector_mismatch(&v.mmproj, &model) {
+                    return Err(msg);
+                }
+            }
+        }
         let mut tokenizer = load_tokenizer(&config, real_engine)?;
         let chat_template = load_chat_template(&config, &tokenizer)?;
 
@@ -135,18 +231,34 @@ impl ServiceState {
                 Arc::new(mock)
             }
             Some(exe) => {
+                #[cfg(not(feature = "mixed_batch"))]
                 let mut args = config.engine_args.clone();
+                #[cfg(not(feature = "mixed_batch"))]
                 let has_model_arg = args
                     .iter()
                     .any(|a| a == "--model" || a == "-m" || a == "--native" || a == "--pack");
+                #[cfg(not(feature = "mixed_batch"))]
                 if !has_model_arg && !config.model_path.is_empty() {
                     args.insert(0, config.model_path.clone());
                     args.insert(0, "--model".to_string());
                 }
+                #[cfg(not(feature = "mixed_batch"))]
                 let sub = StdioSubprocessEngine::spawn_with_log(
                     exe,
                     &args,
                     &config.engine_env,
+                    config.cwd.as_deref(),
+                    config.log_path.as_deref(),
+                    config.max_context,
+                )
+                .map_err(|e| format!("failed to start engine {}: {e}", exe.display()))?;
+                #[cfg(feature = "mixed_batch")]
+                let (args, env) = engine_launch(&config);
+                #[cfg(feature = "mixed_batch")]
+                let sub = StdioSubprocessEngine::spawn_with_log(
+                    exe,
+                    &args,
+                    &env,
                     config.cwd.as_deref(),
                     config.log_path.as_deref(),
                     config.max_context,
@@ -165,6 +277,15 @@ impl ServiceState {
         }
         let mut st = Self::new(config, engine, tokenizer);
         st.chat_template = chat_template;
+        if st.ds41_dialect() {
+            // Official DeepSeek encoding: text from the conversation never turns into special tokens, including the
+            // user-defined ones (｜DSML｜, <dsml:, </dsml:) that the tokenizer would otherwise parse.
+            if let Some(t) = st.tokenizer.real_tokenizer() {
+                let mut v = t.control_tokens();
+                v.extend(t.user_defined_tokens());
+                st.literal_tags = talus_text::literal_tags(v);
+            }
+        }
         Ok(st)
     }
 
@@ -284,7 +405,7 @@ impl ServiceState {
                 JsonValue::obj(vec![
                     ("model", JsonValue::from(self.config.model_name.as_str())),
                     ("max_context", JsonValue::from(self.reported_ctx())),
-                    ("images", JsonValue::from(false)),
+                    ("images", JsonValue::from(self.vision.is_some())),
                     ("health", self.engine_health_json(&health)),
                 ]),
             ),
@@ -484,6 +605,7 @@ fn warm_up(config: &ServerConfig, engine: &dyn Engine, tokenizer: &ByteTokenizer
     ids.truncate(n);
     let req = GenerateRequest {
         prompt_ids: ids,
+        images: None,
         max_new_tokens: 16,
         sampling: SamplingParams {
             temperature: 0.0,
@@ -1592,7 +1714,7 @@ fn early_reply(
             ("max_context", JsonValue::from(state.reported_ctx())),
             ("context", JsonValue::from(state.reported_ctx())),
             ("model", JsonValue::from(state.config.model_name.as_str())),
-            ("images", JsonValue::from(false)),
+            ("images", JsonValue::from(state.vision.is_some())),
             ("api_key", JsonValue::from(state.config.api_key.is_some())),
             ("image_generation", JsonValue::from(false)),
             ("loaded", JsonValue::from(loaded)),
@@ -1699,7 +1821,11 @@ fn handle_get(
                     JsonValue::obj(vec![
                         (
                             "input_modalities",
-                            JsonValue::Array(vec![JsonValue::from("text")]),
+                            JsonValue::Array(if state.vision.is_some() {
+                                vec![JsonValue::from("text"), JsonValue::from("image")]
+                            } else {
+                                vec![JsonValue::from("text")]
+                            }),
                         ),
                         (
                             "output_modalities",
@@ -1748,6 +1874,7 @@ fn handle_get(
                 }
             }
             let ctx = state.reported_ctx();
+            let n_slots = state.engine.total_slots();
             let s = &state.config.sampling;
             let params = JsonValue::obj(vec![
                 ("n_predict", JsonValue::from(state.config.n_predict)),
@@ -1788,10 +1915,7 @@ fn handle_get(
                         ("params", params),
                     ]),
                 ),
-                (
-                    "total_slots",
-                    JsonValue::from(state.config.n_parallel.max(1)),
-                ),
+                ("total_slots", JsonValue::from(n_slots)),
                 (
                     "model_path",
                     JsonValue::from(state.config.model_path.as_str()),
@@ -1813,7 +1937,7 @@ fn handle_get(
                 (
                     "modalities",
                     JsonValue::obj(vec![
-                        ("vision", JsonValue::from(false)),
+                        ("vision", JsonValue::from(state.vision.is_some())),
                         ("audio", JsonValue::from(false)),
                     ]),
                 ),
@@ -1826,10 +1950,7 @@ fn handle_get(
                     JsonValue::obj(vec![
                         ("n_ctx", JsonValue::from(ctx)),
                         ("n_ctx_per_slot", JsonValue::from(ctx)),
-                        (
-                            "n_parallel",
-                            JsonValue::from(state.config.n_parallel.max(1)),
-                        ),
+                        ("n_parallel", JsonValue::from(n_slots)),
                         ("kv_unified", JsonValue::from(state.config.kv_unified)),
                         (
                             "cache_type_k",
@@ -1856,6 +1977,7 @@ fn handle_get(
             ]);
             write_json(stream, 200, &props, &[])
         }
+        #[cfg(not(feature = "mixed_batch"))]
         "/slots" => {
             if !state.engine.is_loaded() {
                 return write_json(stream, 200, &JsonValue::empty_arr(), &[]);
@@ -1870,7 +1992,7 @@ fn handle_get(
             };
             let cache_n = m.last_timings.as_ref().map(|t| t.cache_n).unwrap_or(0);
             drop(m);
-            let n_slots = state.config.n_parallel.max(1);
+            let n_slots = state.engine.total_slots();
             let mut slots = Vec::with_capacity(n_slots);
             for slot_id in 0..n_slots {
                 let slot_busy = slot_id == 0 && busy;
@@ -1884,6 +2006,57 @@ fn handle_get(
                     ("n_prompt_tokens", JsonValue::from(in_use)),
                     ("cache_n", JsonValue::from(cache_n)),
                 ]));
+            }
+            write_json(stream, 200, &JsonValue::Array(slots), &[])
+        }
+        #[cfg(feature = "mixed_batch")]
+        "/slots" => {
+            if !state.engine.is_loaded() {
+                return write_json(stream, 200, &JsonValue::empty_arr(), &[]);
+            }
+            let ctx = state.reported_ctx();
+            let busy = state.running_requests.load(Ordering::Relaxed) > 0;
+            let m = state.metrics.lock().unwrap();
+            let fallback_in_use = if busy {
+                state.active_prompt_tokens.load(Ordering::Relaxed)
+            } else {
+                m.last_prompt_tokens
+            };
+            let fallback_cache_n = m.last_timings.as_ref().map(|t| t.cache_n).unwrap_or(0);
+            drop(m);
+            let slot_states = state.engine.slot_states();
+            let n_slots = slot_states.len().max(1);
+            let mut slots = Vec::with_capacity(n_slots);
+            for sl in slot_states {
+                let slot_busy = sl.is_processing || (n_slots == 1 && sl.id == 0 && busy);
+                let n_prompt = if n_slots == 1 && sl.n_prompt == 0 {
+                    fallback_in_use
+                } else {
+                    sl.n_prompt
+                };
+                let cache_n = if n_slots == 1 && sl.cache_n == 0 {
+                    fallback_cache_n
+                } else {
+                    sl.cache_n
+                };
+                let mut obj = vec![
+                    ("id", JsonValue::from(sl.id)),
+                    ("id_task", JsonValue::from(0)),
+                    ("n_ctx", JsonValue::from(ctx)),
+                    (
+                        "speculative",
+                        JsonValue::from(state.config.draft_max > 0 || state.config.batch_mtp),
+                    ),
+                    ("is_processing", JsonValue::from(slot_busy)),
+                    ("state", JsonValue::from(if slot_busy { 1 } else { 0 })),
+                    ("n_prompt_tokens", JsonValue::from(n_prompt)),
+                    ("n_decoded", JsonValue::from(sl.n_decoded)),
+                    ("cache_n", JsonValue::from(cache_n)),
+                ];
+                if let Some(ts) = sl.t_start {
+                    obj.push(("t_start", JsonValue::from(ts as i64)));
+                }
+                slots.push(JsonValue::obj(obj));
             }
             write_json(stream, 200, &JsonValue::Array(slots), &[])
         }
@@ -2365,6 +2538,17 @@ fn write_stream_error(stream: &mut TcpStream, e: &EngineError, done: bool) {
     let _ = stream.flush();
 }
 
+/// A failed slot save / restore: HTTP 501 `not_supported` when the model's engine has no session save, else the
+/// engine's message as a 400 (unchanged).
+fn send_slot_error(stream: &mut TcpStream, path: &str, e: &EngineError) -> std::io::Result<()> {
+    match e {
+        EngineError::Unsupported(msg) => {
+            send_post_error(stream, path, 501, msg, None, Some("not_supported"))
+        }
+        _ => send_post_error(stream, path, 400, &e.to_string(), None, None),
+    }
+}
+
 fn send_post_error(
     stream: &mut TcpStream,
     path: &str,
@@ -2526,7 +2710,7 @@ fn handle_slot_action(
                         ]);
                         write_json(stream, 200, &out, &[])
                     }
-                    Err(e) => send_post_error(stream, &req.path, 400, &e.to_string(), None, None),
+                    Err(e) => send_slot_error(stream, &req.path, &e),
                 }
             } else {
                 if !full_path.exists() {
@@ -2553,7 +2737,7 @@ fn handle_slot_action(
                         ]);
                         write_json(stream, 200, &out, &[])
                     }
-                    Err(e) => send_post_error(stream, &req.path, 400, &e.to_string(), None, None),
+                    Err(e) => send_slot_error(stream, &req.path, &e),
                 }
             }
         }
@@ -2821,7 +3005,7 @@ impl<'a> RequestTracker<'a> {
             e2e_s,
             &timings.finish_reason,
         );
-        m.history.push(JsonValue::obj(vec![
+        let mut hist_fields = vec![
             ("prompt_tokens", JsonValue::from(self.prompt_tokens)),
             ("reused", JsonValue::from(timings.cache_n)),
             ("output_tokens", JsonValue::from(timings.predicted_n)),
@@ -2841,7 +3025,11 @@ impl<'a> RequestTracker<'a> {
                 "accepted",
                 JsonValue::from(timings.draft_accepted.unwrap_or(0)),
             ),
-        ]));
+        ];
+        if let Some(vms) = timings.vision_ms {
+            hist_fields.push(("vision_ms", JsonValue::from(EngineTimings::round1(vms))));
+        }
+        m.history.push(JsonValue::obj(hist_fields));
         if m.history.len() > 100 {
             m.history.remove(0);
         }
@@ -2860,6 +3048,13 @@ impl Drop for RequestTracker<'_> {
         self.state.running_requests.fetch_sub(1, Ordering::SeqCst);
         self.state.touch_activity();
     }
+}
+
+/// The inference engines and Python server reserve this much context for every request.
+const CTX_SLACK: usize = 8;
+
+fn completion_room(ctx: usize, prompt_tokens: usize) -> Option<usize> {
+    ctx.checked_sub(CTX_SLACK)?.checked_sub(prompt_tokens)
 }
 
 fn handle_llama_completion(
@@ -2881,8 +3076,13 @@ fn handle_llama_completion(
     };
     let want_lp = sampling.logprobs.is_some();
     let mut lp_entries: Vec<JsonValue> = Vec::new();
-    let ctx = state.reported_ctx();
-    if ids.len() >= ctx {
+    let raw_n = req
+        .get_i64("n_predict")
+        .or_else(|| req.get_i64("max_tokens"))
+        .unwrap_or(-1);
+    let Some(room) =
+        completion_room(state.reported_ctx(), ids.len()).filter(|&room| room > 0 || raw_n == 0)
+    else {
         return send_post_error(
             stream,
             "/completion",
@@ -2891,17 +3091,11 @@ fn handle_llama_completion(
             Some("prompt"),
             Some("context_length_exceeded"),
         );
-    }
-    let raw_n = req
-        .get_i64("n_predict")
-        .or_else(|| req.get_i64("max_tokens"))
-        .unwrap_or(-1);
+    };
     let max_new = if raw_n < 0 {
-        (ctx - ids.len()).max(1)
-    } else if raw_n == 0 {
-        0
+        room
     } else {
-        (raw_n as usize).min(ctx - ids.len())
+        (raw_n as usize).min(room)
     };
 
     let want_stream = req.get_bool("stream").unwrap_or(false);
@@ -2910,6 +3104,7 @@ fn handle_llama_completion(
 
     let gen_req = GenerateRequest {
         prompt_ids: ids.clone(),
+        images: None,
         max_new_tokens: max_new,
         sampling,
         stop_tokens: state.tokenizer.stop_tokens.clone(),
@@ -3130,8 +3325,13 @@ fn handle_openai_completions(
     };
     let want_lp = sampling.logprobs.is_some();
     let mut lp_entries: Vec<JsonValue> = Vec::new();
-    let ctx = state.reported_ctx();
-    if ids.len() >= ctx {
+    let raw_n = req
+        .get_i64("max_tokens")
+        .or_else(|| req.get_i64("n_predict"))
+        .unwrap_or(256);
+    let Some(room) =
+        completion_room(state.reported_ctx(), ids.len()).filter(|&room| room > 0 || raw_n == 0)
+    else {
         return send_post_error(
             stream,
             "/v1/completions",
@@ -3140,17 +3340,11 @@ fn handle_openai_completions(
             Some("prompt"),
             Some("context_length_exceeded"),
         );
-    }
-    let raw_n = req
-        .get_i64("max_tokens")
-        .or_else(|| req.get_i64("n_predict"))
-        .unwrap_or(256);
+    };
     let max_new = if raw_n < 0 {
-        (ctx - ids.len()).max(1)
-    } else if raw_n == 0 {
-        0
+        room
     } else {
-        (raw_n as usize).min(ctx - ids.len())
+        (raw_n as usize).min(room)
     };
 
     let want_stream = req.get_bool("stream").unwrap_or(false);
@@ -3162,6 +3356,7 @@ fn handle_openai_completions(
 
     let gen_req = GenerateRequest {
         prompt_ids: ids.clone(),
+        images: None,
         max_new_tokens: max_new,
         sampling,
         stop_tokens: state.tokenizer.stop_tokens.clone(),
@@ -3433,6 +3628,58 @@ struct PreparedChat {
     force: Option<String>,
     /// E1 (opt-in): entries of generated tokens not yet handed to the client (chat streams drain it per chunk).
     lp_entries: std::cell::RefCell<Vec<JsonValue>>,
+    images: Option<Arc<crate::vision::ImageInput>>,
+}
+
+/// A rendered chat: token IDs (with image cells expanded), thinking mode, and optional resized pixel payload.
+type EncodedChat = (Vec<u32>, bool, Option<Arc<crate::vision::ImageInput>>);
+
+fn encode_with_images(
+    state: &ServiceState,
+    prompt: &str,
+    plain: &[(usize, usize)],
+    thinking: bool,
+) -> Result<EncodedChat, String> {
+    let enc = state
+        .vision
+        .as_ref()
+        .ok_or_else(|| format!("{}no encoder", crate::vision::ERR_ENCODER))?;
+    let (ids, images) = enc.encode_prompt(prompt, plain, &state.tokenizer)?;
+    Ok((ids, thinking, Some(Arc::new(images))))
+}
+
+/// Qwen4-35B-A3B engine build: the run config's engine is `<...>/qwen4/talus-cli` (as the tarball ships it and `talus setup`
+/// writes it; the same test the vision block and the batching guard use). The mock engine is never Qwen4.
+pub fn qwen4_engine(config: &ServerConfig) -> bool {
+    !config.mock_mode
+        && config
+            .exe_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .and_then(|d| d.file_name())
+            .is_some_and(|n| n == "qwen4")
+}
+
+/// Literal-tag marking for the Jinja path (operator 2026-12-09, merge15). Control-token literals written inside message text
+/// (e.g. `<tool_call>`) are marked so they encode as plain text, not as special tokens. With `system_special` (Qwen4 only,
+/// see [`qwen4_engine`]) SYSTEM-role messages are left unmarked, so their control tags encode as the real special tokens, as
+/// llama.cpp's parse_special does; user / assistant / tool content keeps the plain-text guard. Other models: unchanged.
+pub fn mark_chat_literals(
+    messages: &[serde_json::Value],
+    tools: Option<&[serde_json::Value]>,
+    tags: &[(String, String)],
+    system_special: bool,
+) -> (Vec<serde_json::Value>, Option<Vec<serde_json::Value>>, bool) {
+    let (mut marked, marked_tools, changed) =
+        talus_text::mark_think_literals(messages, tools, Some(tags));
+    if system_special {
+        for (i, m) in messages.iter().enumerate() {
+            if m.get("role").and_then(|r| r.as_str()) == Some("system") {
+                marked[i] = m.clone();
+            }
+        }
+    }
+    (marked, marked_tools, changed)
 }
 
 fn render_and_encode_chat(
@@ -3441,29 +3688,31 @@ fn render_and_encode_chat(
     kw: &crate::frontend::TemplateKwargs,
     state: &ServiceState,
     force: Option<&str>,
-) -> Result<(Vec<u32>, bool), String> {
+) -> Result<EncodedChat, String> {
     if let Some(ref tpl) = state.chat_template {
         let s_msgs: Vec<serde_json::Value> = messages
             .iter()
             .map(crate::frontend::to_serde_value)
             .collect();
-        let s_tools: Option<Vec<serde_json::Value>> =
-            tools.map(|ts| ts.iter().map(crate::frontend::to_serde_value).collect());
-        let (marked_msgs, marked_tools, changed) =
-            talus_text::mark_think_literals(&s_msgs, s_tools.as_deref(), Some(&state.literal_tags));
-        let mut kw_map = serde_json::Map::new();
-        if let Some(et) = kw.enable_thinking {
-            kw_map.insert("enable_thinking".to_string(), serde_json::Value::Bool(et));
-        }
-        if let Some(ref eff) = kw.reasoning_effort {
-            kw_map.insert(
-                "reasoning_effort".to_string(),
-                serde_json::Value::String(eff.clone()),
-            );
-        }
-        if let Some(pt) = kw.preserve_thinking {
-            kw_map.insert("preserve_thinking".to_string(), serde_json::Value::Bool(pt));
-        }
+        let s_tools: Option<Vec<serde_json::Value>> = tools.map(|ts| {
+            ts.iter()
+                .map(|tool| {
+                    let function = crate::frontend::to_serde_value(tool);
+                    if state.config.openai_tool_template {
+                        serde_json::json!({"type": "function", "function": function})
+                    } else {
+                        function
+                    }
+                })
+                .collect()
+        });
+        let (marked_msgs, marked_tools, changed) = mark_chat_literals(
+            &s_msgs,
+            s_tools.as_deref(),
+            &state.literal_tags,
+            qwen4_engine(&state.config),
+        );
+        let kw_map = kw.template_map();
         let mut rendered = tpl
             .render(
                 &marked_msgs,
@@ -3478,16 +3727,23 @@ fn render_and_encode_chat(
                 rendered.push_str(f);
             }
         }
+        let has_imgs = crate::vision::has_images(&rendered);
         let ids = if changed {
             let (clean, plain_spans) =
                 talus_text::unmark_think_literals(&rendered, Some(&state.literal_tags));
+            if has_imgs {
+                return encode_with_images(state, &clean, &plain_spans, thinking);
+            }
             state
                 .tokenizer
                 .encode_with_plain_spans(&clean, true, &plain_spans)
         } else {
+            if has_imgs {
+                return encode_with_images(state, &rendered, &[], thinking);
+            }
             state.tokenizer.encode(&rendered, true)
         };
-        Ok((ids, thinking))
+        Ok((ids, thinking, None))
     } else {
         let mut rendered = render_chat_prompt(messages, tools, kw);
         let thinking = kw.thinking_enabled();
@@ -3497,8 +3753,30 @@ fn render_and_encode_chat(
             }
         }
         let segments = unmark_think_literals(&rendered);
+        if crate::vision::has_images(&rendered) {
+            let (mut clean, mut spans) = (String::new(), Vec::new());
+            for (seg, is_plain) in &segments {
+                if *is_plain {
+                    spans.push((clean.len(), clean.len() + seg.len()));
+                }
+                clean.push_str(seg);
+            }
+            return encode_with_images(state, &clean, &spans, thinking);
+        }
         let ids = state.tokenizer.encode_with_plain(&segments);
-        Ok((ids, thinking))
+        Ok((ids, thinking, None))
+    }
+}
+
+struct ChatPrepError {
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl From<String> for ChatPrepError {
+    fn from(message: String) -> Self {
+        let code = crate::frontend::content_err_code(&message);
+        Self { message, code }
     }
 }
 
@@ -3510,21 +3788,24 @@ fn prepare_chat(
     state: &ServiceState,
     raw_max_tokens: i64,
     force: Option<String>,
-) -> Result<PreparedChat, String> {
+) -> Result<PreparedChat, ChatPrepError> {
     let (sampling, stops) = parse_sampling_from_req(req, &state.config.sampling)?;
-    let (ids, thinking) =
+    let (ids, thinking, images) =
         render_and_encode_chat(messages, tools.as_deref(), kw, state, force.as_deref())?;
     let ctx = state.reported_ctx();
-    if ids.len() >= ctx {
-        return Err(format!(
-            "prompt ({} tokens) exceeds context length ({ctx} tokens)",
-            ids.len()
-        ));
-    }
+    let Some(room) = completion_room(ctx, ids.len()).filter(|&room| room > 0) else {
+        return Err(ChatPrepError {
+            message: format!(
+                "prompt ({} tokens) leaves no room for a completion in the context ({ctx} tokens)",
+                ids.len()
+            ),
+            code: Some("context_length_exceeded"),
+        });
+    };
     let max_new = if raw_max_tokens <= 0 {
-        (ctx - ids.len()).max(1)
+        room
     } else {
-        (raw_max_tokens as usize).min(ctx - ids.len())
+        (raw_max_tokens as usize).min(room)
     };
     Ok(PreparedChat {
         ids,
@@ -3535,6 +3816,7 @@ fn prepare_chat(
         stops,
         force,
         lp_entries: std::cell::RefCell::new(Vec::new()),
+        images,
     })
 }
 
@@ -3600,7 +3882,8 @@ where
         true,
     )
     .with_reasoning_rescue(state.config.reasoning_recovery)
-    .with_tight_recovery(state.config.tool_call_recovery_tight);
+    .with_tight_recovery(state.config.tool_call_recovery_tight)
+    .with_dsml(state.ds41_dialect());
     let mut detok = Detokenizer::new(&state.tokenizer);
     let mut stop_matcher = if prep.stops.is_empty() {
         None
@@ -3635,6 +3918,7 @@ where
     let mut tracker = RequestTracker::begin(state, prep.ids.len());
     let gen_req = GenerateRequest {
         prompt_ids: prep.ids.clone(),
+        images: prep.images.clone(),
         max_new_tokens: prep.max_new,
         sampling: prep.sampling.clone(),
         stop_tokens: state.tokenizer.stop_tokens.clone(),
@@ -3952,13 +4236,14 @@ fn handle_openai_chat(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
-    let (messages, mut tools, mut kw) = match openai_to_messages(req) {
-        Ok(v) => v,
-        Err(e) => {
-            let code = crate::frontend::content_err_code(&e);
-            return send_post_error(stream, "/v1/chat/completions", 400, &e, None, code);
-        }
-    };
+    let (mut messages, mut tools, mut kw) =
+        match openai_to_messages_with_effort(req, None, state.effort_dialect()) {
+            Ok(v) => v,
+            Err(e) => {
+                let code = crate::frontend::content_err_code(&e);
+                return send_post_error(stream, "/v1/chat/completions", 400, &e, None, code);
+            }
+        };
     // E6: grammar-constrained output. Thinking is turned off for these requests (the whole reply is the JSON value);
     // json_object stays ignored on engines without support (as before), json_schema gets an honest 400 there.
     let client = &*stream;
@@ -4043,11 +4328,31 @@ fn handle_openai_chat(
             None,
         );
     }
+    if state.config.openai_tool_plan
+        && state.config.openai_tool_template
+        && force.is_none()
+        && req.get_bool("parallel_tool_calls") != Some(false)
+        && messages
+            .iter()
+            .all(|message| matches!(message.get_str("role"), Some("system" | "user")))
+    {
+        if let Some(tool_defs) = tools.as_mut().filter(|tools| tools.len() >= 2) {
+            crate::tool_plan::apply(&mut messages, tool_defs);
+            kw.enable_thinking.get_or_insert(false);
+        }
+    }
     let mut prep = match prepare_chat(&messages, tools, &kw, req, state, raw_max, force) {
         Ok(p) => p,
         Err(e) => {
-            let code = crate::frontend::content_err_code(&e);
-            return send_post_error(stream, "/v1/chat/completions", 400, &e, None, code);
+            let status = crate::vision::err_status(&e.message);
+            return send_post_error(
+                stream,
+                "/v1/chat/completions",
+                status,
+                &e.message,
+                None,
+                e.code,
+            );
         }
     };
     prep.sampling.logprobs = match crate::logprobs::parse_request(req, true, state) {
@@ -4418,7 +4723,11 @@ fn handle_responses(
         Ok(t) => t,
         Err(e) => return write_json(stream, e.status, &e.to_body(), &[]),
     };
-    let kw = match responses_template_kwargs(req, Some(&state.config.reasoning_effort)) {
+    let kw = match responses_template_kwargs(
+        req,
+        Some(&state.config.reasoning_effort),
+        state.effort_dialect(),
+    ) {
         Ok(k) => k,
         Err(e) => return write_json(stream, e.status, &e.to_body(), &[]),
     };
@@ -4426,13 +4735,9 @@ fn handle_responses(
     let prep = match prepare_chat(&messages, tools, &kw, req, state, raw_max, None) {
         Ok(p) => p,
         Err(e) => {
-            let code = if e.contains("context") {
-                Some("context_length_exceeded")
-            } else {
-                crate::frontend::content_err_code(&e)
-            };
-            let body = responses_error_body(&e, "invalid_request_error", Some("input"), code);
-            return write_json(stream, 400, &body, &[]);
+            let body =
+                responses_error_body(&e.message, "invalid_request_error", Some("input"), e.code);
+            return write_json(stream, crate::vision::err_status(&e.message), &body, &[]);
         }
     };
 
@@ -4539,19 +4844,25 @@ fn handle_anthropic_count_tokens(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
-    let (messages, tools, kw) =
-        match anthropic_to_messages(req, state.config.anthropic_think_unasked) {
-            Ok(v) => v,
-            Err(e) => {
-                return send_post_error(stream, "/v1/messages/count_tokens", 400, &e, None, None)
-            }
-        };
+    let (messages, tools, kw) = match anthropic_to_messages_with_effort(
+        req,
+        state.config.anthropic_think_unasked,
+        None,
+        state.effort_dialect(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return send_post_error(stream, "/v1/messages/count_tokens", 400, &e, None, None),
+    };
     if let Err(e) = parse_sampling_from_req(req, &state.config.sampling) {
         return send_post_error(stream, "/v1/messages/count_tokens", 400, &e, None, None);
     }
-    let (ids, _) = match render_and_encode_chat(&messages, tools.as_deref(), &kw, state, None) {
+    let (ids, _, _) = match render_and_encode_chat(&messages, tools.as_deref(), &kw, state, None) {
         Ok(v) => v,
-        Err(e) => return send_post_error(stream, "/v1/messages/count_tokens", 400, &e, None, None),
+        Err(e) => {
+            let code = crate::frontend::content_err_code(&e);
+            let status = crate::vision::err_status(&e);
+            return send_post_error(stream, "/v1/messages/count_tokens", status, &e, None, code);
+        }
     };
     let body = JsonValue::obj(vec![("input_tokens", JsonValue::from(ids.len()))]);
     write_json(stream, 200, &body, &[])
@@ -4562,11 +4873,15 @@ fn handle_anthropic_messages(
     req: &JsonValue,
     state: &Arc<ServiceState>,
 ) -> std::io::Result<()> {
-    let (messages, mut tools, kw) =
-        match anthropic_to_messages(req, state.config.anthropic_think_unasked) {
-            Ok(v) => v,
-            Err(e) => return send_post_error(stream, "/v1/messages", 400, &e, None, None),
-        };
+    let (messages, mut tools, kw) = match anthropic_to_messages_with_effort(
+        req,
+        state.config.anthropic_think_unasked,
+        None,
+        state.effort_dialect(),
+    ) {
+        Ok(v) => v,
+        Err(e) => return send_post_error(stream, "/v1/messages", 400, &e, None, None),
+    };
     let (choice_mode, _) = match tool_choice_of(req.get("tool_choice")) {
         Ok(v) => v,
         Err(e) => {
@@ -4585,7 +4900,10 @@ fn handle_anthropic_messages(
     let raw_max = req.get_i64("max_tokens").unwrap_or(0);
     let prep = match prepare_chat(&messages, tools, &kw, req, state, raw_max, force) {
         Ok(p) => p,
-        Err(e) => return send_post_error(stream, "/v1/messages", 400, &e, None, None),
+        Err(e) => {
+            let status = crate::vision::err_status(&e.message);
+            return send_post_error(stream, "/v1/messages", status, &e.message, None, e.code);
+        }
     };
 
     let want_stream = req.get_bool("stream").unwrap_or(false);
@@ -4970,6 +5288,118 @@ fn anthropic_collect(events: &[(String, JsonValue)]) -> JsonValue {
     }
     msg.insert("content", JsonValue::Array(blocks));
     msg
+}
+
+#[cfg(test)]
+mod jinja_tool_template_tests {
+    use super::*;
+    use crate::engine::ScriptedMockEngine;
+    use crate::frontend::openai_to_messages;
+
+    #[test]
+    fn openai_tool_envelope_is_opt_in_at_jinja_boundary() {
+        let request = JsonValue::parse(
+            r#"{"messages":[{"role":"user","content":"Check inventory"}],"tools":[{"type":"function","function":{"name":"inventory","description":"Check stock","parameters":{"type":"object","properties":{"available":{"type":"boolean"}}}}}]}"#,
+        )
+        .unwrap();
+        let (messages, tools, kwargs) = openai_to_messages(&request).unwrap();
+        let tools = tools.unwrap();
+        assert_eq!(tools[0].get_str("name"), Some("inventory"));
+
+        let normalized = crate::frontend::to_serde_value(&tools[0]);
+        for (settings, expected) in [
+            ("{}", normalized.clone()),
+            (
+                r#"{"openai_tool_template":true}"#,
+                serde_json::json!({"type": "function", "function": normalized}),
+            ),
+        ] {
+            let config = ServerConfig::from_json(&JsonValue::parse(settings).unwrap()).unwrap();
+            let tokenizer = ByteTokenizer::new();
+            let engine = Arc::new(ScriptedMockEngine::new(tokenizer.clone()));
+            let mut state = ServiceState::new(config, engine, tokenizer);
+            state.chat_template = Some(Arc::new(
+                talus_text::ChatTemplate::from_str("{{ tools[0] | tojson }}").unwrap(),
+            ));
+            let (ids, _, _) =
+                render_and_encode_chat(&messages, Some(&tools), &kwargs, &state, None).unwrap();
+            let rendered: serde_json::Value =
+                serde_json::from_str(&state.tokenizer.decode(&ids)).unwrap();
+            assert_eq!(rendered, expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod literal_tag_tests {
+    use super::*;
+
+    fn tags() -> Vec<(String, String)> {
+        talus_text::literal_tags(["<tool_call>", "</tool_call>", "<think>", "</think>"])
+    }
+    fn msgs() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({"role": "system", "content": "Answer with <tool_call>{...}</tool_call>."}),
+            serde_json::json!({"role": "user", "content": "Write <tool_call> here as text."}),
+        ]
+    }
+
+    #[test]
+    fn qwen4_engine_is_the_qwen4_build_dir() {
+        let mut c = ServerConfig::default();
+        c.mock_mode = false;
+        c.exe_path = Some(std::path::PathBuf::from("/opt/talus/bin/qwen4/talus-cli"));
+        assert!(qwen4_engine(&c));
+        c.exe_path = Some(std::path::PathBuf::from("/opt/talus/bin/talus-cli"));
+        assert!(!qwen4_engine(&c));
+        c.exe_path = Some(std::path::PathBuf::from("/opt/talus/bin/qwen4/talus-cli"));
+        c.mock_mode = true;
+        assert!(!qwen4_engine(&c));
+    }
+
+    #[test]
+    fn qwen4_system_literals_stay_unmarked_user_literals_stay_plain() {
+        let (m, _, changed) = mark_chat_literals(&msgs(), None, &tags(), true);
+        assert!(changed);
+        // system: untouched, so its tags encode as special tokens
+        assert_eq!(m[0], msgs()[0]);
+        // user: marked (plain-text guard unchanged)
+        assert_ne!(m[1], msgs()[1]);
+        let (u, _, _) = talus_text::mark_think_literals(&msgs()[1..], None, Some(&tags()));
+        assert_eq!(m[1], u[0]);
+    }
+
+    #[test]
+    fn other_models_mark_every_role_as_before() {
+        let (m, t, changed) = mark_chat_literals(&msgs(), None, &tags(), false);
+        let (old, old_t, old_changed) =
+            talus_text::mark_think_literals(&msgs(), None, Some(&tags()));
+        assert_eq!((m, t, changed), (old, old_t, old_changed));
+        assert_ne!(old_changed, false);
+    }
+
+    #[test]
+    fn qwen4_system_tags_render_and_encode_as_special_user_as_plain() {
+        // after rendering, unmark: only the user span comes back as a plain span; the system tag stays in the text
+        let tpl = talus_text::ChatTemplate::from_str(
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}\n{% endfor %}",
+        )
+        .unwrap();
+        let (m, _, _) = mark_chat_literals(&msgs(), None, &tags(), true);
+        let rendered = tpl.render(&m, None, false, None).unwrap();
+        let (clean, spans) = talus_text::unmark_think_literals(&rendered, Some(&tags()));
+        assert!(clean.contains("<system>Answer with <tool_call>{...}</tool_call>."));
+        assert!(!spans.is_empty(), "the user tag is a plain span");
+        let plain: String = spans.iter().map(|&(a, b)| &clean[a..b]).collect();
+        assert!(
+            plain.contains("<tool_call>"),
+            "user <tool_call> is plain text: {plain:?}"
+        );
+        assert!(
+            !plain.contains("</tool_call>."),
+            "system tags are not plain spans"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -52,6 +52,13 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 /// the weight read once, every output bit-identical to its own single-row call.
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// pf3500 (c) STRATA_PLE_EXACT_NT: bf16_gemv_fp32_mmvf_multi for up to 16 / 32 rows per launch (cfg 1-4, see native_bf16.cu),
+/// every output bitwise the 8-row call's. Returns false (nothing launched) when it does not apply (n_in must take block 256).
+int bf16_gemv_fp32_mmvf_wide_rows(int cfg);
+bool bf16_gemv_fp32_mmvf_wide(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                              int64_t n_out, int n_tok, int cfg, void* stream);
+#endif  // STRATA_GEOMETRY_QWEN4_35B (pf3500 c)
 /// S26 STRATA_LFUSE: bf16_gemv_fp32_mmvf_multi(x, ldx, w, y, ldy, n_in, n_out, n_tok) plus the 1-row
 /// bf16_gemv_fp32_mmvf_multi(x, ldx, w_aux, y_aux, ldy_aux, n_in, 1, n_tok) in ONE launch, every output bitwise the
 /// two calls'. Returns false (nothing launched) unless the rows path applies (STRATA_MMVF_ROWS=1, n_out >= 64, 2-8 rows).

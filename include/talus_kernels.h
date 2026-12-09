@@ -1997,6 +1997,33 @@ tk_status tk_q36_attn_prep(
     int32_t vt_ctx,
     tk_stream stream) TK_NOEXCEPT;
 
+/* Talus 2.0 vision (Qwen3.8-27B): tk_q36_attn_prep with interleaved M-RoPE. `mrope_tab` is a device int32 [cells][3]
+ * (t, h, w); the rotation of pair p at cell *pos0 + t uses mrope_tab[cell * 3 + p % 3]. Cache writes are unchanged. */
+tk_status tk_q36_attn_prep_mrope(
+    tk_ctx* ctx,
+    int32_t n_tok,
+    const float* qg,
+    const float* kx,
+    const float* vx,
+    const float* qw,
+    const float* kw,
+    float* q,
+    float* gate,
+    void* kc,
+    void* vc,
+    int32_t h,
+    int32_t hkv,
+    int32_t hd,
+    int32_t n_rot,
+    const int32_t* pos0,
+    int32_t ctx_len,
+    float base,
+    float eps,
+    void* vt,
+    int32_t vt_ctx,
+    const int32_t* mrope_tab,
+    tk_stream stream) TK_NOEXCEPT;
+
 tk_status tk_q36_attn_part(
     tk_ctx* ctx,
     int32_t grid_x,

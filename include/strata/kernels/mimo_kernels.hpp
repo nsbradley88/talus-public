@@ -7,7 +7,8 @@ namespace strata::kernels {
 
 /// Returns true if `ggml_type` is one of the MiMo MoE expert quantization types
 /// supported by `mimo_mmvq_ids` and `mimo_prefill_moe_mmq`:
-/// IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ1_M (29), Q2_K (10).
+/// IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ1_M (29), Q2_K (10); IQ1_S (19, ds-iq1s:
+/// `mimo_mmvq_ids` only, see mimo_has_grouped_mmq).
 inline constexpr bool mimo_is_iq_qtype(int ggml_type) noexcept {
     switch (ggml_type) {
         case 10: // GGML_TYPE_Q2_K
@@ -17,10 +18,16 @@ inline constexpr bool mimo_is_iq_qtype(int ggml_type) noexcept {
         case 21: // GGML_TYPE_IQ3_S
         case 22: // GGML_TYPE_IQ2_S
         case 29: // GGML_TYPE_IQ1_M
+        case 19: // GGML_TYPE_IQ1_S (ds-iq1s, talus#103)
             return true;
         default:
             return false;
     }
+}
+
+/// ds-iq1s: the types `mimo_prefill_moe_mmq` / `_q8` cover (IQ1_S's grouped prefill is llama.cpp's MMQ or tp_moe).
+inline constexpr bool mimo_has_grouped_mmq(int ggml_type) noexcept {
+    return mimo_is_iq_qtype(ggml_type) && ggml_type != 19;
 }
 
 /// Quantize `n_rows x n_cols` FP32 activations into contiguous `block_q8_1` blocks (`n_cols % 32 == 0`).
@@ -50,6 +57,13 @@ void mimo_mmvq_ids(
     const void*         weights2 = nullptr,
     float*              y2 = nullptr,
     int                 x_group = 1);
+
+/// ds-ids (talus#103 M3): DeepSeek V4.1 expert mat-vec for IQ1_S (19), IQ2_XXS (16), IQ2_XS (17), IQ2_S (22): the
+/// mimo_mmvq_ids contract and decoders with llama.cpp's mul_mat_vec_q reduction order (bitwise llama.cpp on gfx1151).
+/// `ver` -1 = default per shape (DS_IDS_VER overrides; 0..3 = rows 4 / 8 per wave x loop / preloaded). false = not covered.
+bool ds_mmvq_ids(int ggml_type, const void* weights, std::size_t expert_bytes, const std::int32_t* ids, int n_ids,
+                 const void* x_q8_1, bool x_per_id, float* y, int n_in, int n_out, void* stream,
+                 const void* weights2 = nullptr, float* y2 = nullptr, int x_group = 1, int ver = -1);
 
 /// S6: launch plan of mimo_attn_swa_sinks. kind 1 = prefill v2 (TALUS_MIMO_SWA_VER 2, GQA 8), 2 = prefill
 /// v1, 3 = v2 decode (a, b, c = hq, warps, u), 4 = v2 drafter (HDK 128), 5 = v1 decode (a = heads per wave 4 / 1).

@@ -15,7 +15,7 @@
 //! `p` without `x` - distributionally the same as the old "sample the row and keep the draft iff it equals the
 //! sample" rule, which is what the serve loops keep doing for those rows.
 //!
-//! Kill switch: [`ssamp_enabled`] reads a per-model environment variable (default ON since the operator's 2026-10-24
+//! Kill switch: [`ssamp_enabled`] reads a per-model environment variable (default ON, a product
 //! decision; `=0` restores the exact-match rule): the per-seed sampled bytes depend on it, the output distribution does
 //! not. Greedy requests never reach this module.
 

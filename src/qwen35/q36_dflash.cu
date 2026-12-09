@@ -123,25 +123,60 @@ __global__ void k_kv_store_f16(const float* k, const float* v, __half* kring, __
     if (i < v_width) vring[cell * v_width + i] = __float2half(v[(size_t) r * v_width + i]);
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// grid (heads_kv, chunks, gq / 4), 256 threads; 32 query vectors per block (8 rows x 4 heads: gq % 4 == 0, hd 128)
+#else
 /// grid (heads_kv, chunks), 256 threads; 32 query vectors per KV head (8 rows x 4 heads: gq must be 4, hd 128)
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// lo_p (optional): the lowest position the ring holds for this conversation (Q4DFlash after a prefix reuse)
+__global__ void __launch_bounds__(256) k_dfa_part(const float* q, const float* kring, const float* vring, const int32_t* pos,
+                                                  int heads, int heads_kv, int ring, int window, float scale, float* part,
+                                                  const int32_t* lo_p = nullptr) {
+#else
 __global__ void __launch_bounds__(256) k_dfa_part(const float* q, const float* kring, const float* vring, const int32_t* pos,
                                                   int heads, int heads_kv, int ring, int window, float scale, float* part) {
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     constexpr int HD = 128, QV = 32;
     __shared__ float sq[QV][HD];
     __shared__ float sk[kTile][HD + 1];
     __shared__ float ss[QV][kChunk];
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int g = blockIdx.x, c = blockIdx.y, hgi = blockIdx.z, tid = threadIdx.x;
+    const int gq = heads / heads_kv, hg = gridDim.z, nch = gridDim.y;
+    const int qh_base = g * gq + hgi * 4;
+#else
     const int g = blockIdx.x, c = blockIdx.y, tid = threadIdx.x, gq = heads / heads_kv, nch = gridDim.y;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int P = *pos, lo = max(max(0, P - window + 1), lo_p != nullptr ? *lo_p : 0), hi = P + kRows - 1,
+              k0 = lo + c * kChunk;
+#else
     const int P = *pos, lo = max(0, P - window + 1), hi = P + kRows - 1, k0 = lo + c * kChunk;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const size_t slot = ((size_t) c * heads_kv + g) * hg + hgi;
+    const size_t nslot = (size_t) nch * heads_kv * hg;
+    float* acc = part + slot * QV * HD;
+    float* pm = part + nslot * QV * HD + slot * QV;
+    float* pl = pm + nslot * QV;
+#else
     float* acc = part + ((size_t) c * heads_kv + g) * QV * HD;
     float* pm = part + (size_t) nch * heads_kv * QV * HD + ((size_t) c * heads_kv + g) * QV;
     float* pl = pm + (size_t) nch * heads_kv * QV;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     if (k0 > hi) {
         if (tid < QV) { pm[tid] = -INFINITY; pl[tid] = 0.f; }
         return;
     }
     for (int idx = tid; idx < QV * HD; idx += 256) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const int qi = idx / HD, d = idx % HD, i = qi >> 2, j = qi & 3;
+        sq[qi][d] = q[((size_t) i * heads + qh_base + j) * HD + d] * scale;
+#else
         const int qi = idx / HD, d = idx % HD, i = qi / gq, j = qi % gq;
         sq[qi][d] = q[((size_t) i * heads + g * gq + j) * HD + d] * scale;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     }
     for (int t = 0; t < kChunk / kTile; ++t) {
         __syncthreads();
@@ -150,7 +185,11 @@ __global__ void __launch_bounds__(256) k_dfa_part(const float* q, const float* k
             sk[kk][d] = kp <= hi ? kring[((size_t) (kp % ring) * heads_kv + g) * HD + d] : 0.f;
         }
         __syncthreads();
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const int qi = tid >> 3, i = qi >> 2;
+#else
         const int qi = tid >> 3, i = qi / gq;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         for (int m = 0; m < kTile / 8; ++m) {
             const int kk = (tid & 7) + 8 * m, kp = k0 + t * kTile + kk;
             float dot = 0.f;
@@ -199,18 +238,43 @@ __global__ void __launch_bounds__(256) k_dfa_part(const float* q, const float* k
 /// grid (heads, 8 rows), hd threads: the chunks' partials merged
 __global__ void k_dfa_merge(const float* part, int heads, int heads_kv, int nch, float* out) {
     constexpr int HD = 128, QV = 32;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x;
+    const int gq = heads / heads_kv, hg = gq >> 2, g = h / gq, h_in_g = h % gq;
+    const int hgi = h_in_g >> 2, qi = i * 4 + (h_in_g & 3);
+    const size_t nslot = (size_t) nch * heads_kv * hg;
+    const float* pm = part + nslot * QV * HD;
+    const float* pl = pm + nslot * QV;
+#else
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, gq = heads / heads_kv, g = h / gq, qi = i * gq + h % gq;
     const float* pm = part + (size_t) nch * heads_kv * QV * HD;
     const float* pl = pm + (size_t) nch * heads_kv * QV;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     float M = -INFINITY;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    for (int c = 0; c < nch; ++c) {
+        const size_t slot = ((size_t) c * heads_kv + g) * hg + hgi;
+        M = fmaxf(M, pm[slot * QV + qi]);
+    }
+#else
     for (int c = 0; c < nch; ++c) M = fmaxf(M, pm[((size_t) c * heads_kv + g) * QV + qi]);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     float L = 0.f, o = 0.f;
     for (int c = 0; c < nch; ++c) {
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        const size_t slot = ((size_t) c * heads_kv + g) * hg + hgi;
+        const size_t mi = slot * QV + qi;
+#else
         const size_t mi = ((size_t) c * heads_kv + g) * QV + qi;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
         if (pm[mi] == -INFINITY) continue;
         const float e = expf(pm[mi] - M);
         L += pl[mi] * e;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+        o += part[mi * HD + d] * e;
+#else
         o += part[(((size_t) c * heads_kv + g) * QV + qi) * HD + d] * e;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     }
     out[((size_t) i * heads + h) * HD + d] = L > 0.f ? o / L : 0.f;
 }
@@ -448,6 +512,64 @@ __global__ void __launch_bounds__(256) k_select_chain(const int32_t* cand, const
     }
 }
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+__device__ __forceinline__ float bf16_at(const uint16_t* row, int r) {
+    const uint32_t u = (uint32_t) row[r] << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/// one block of 256 (8 waves of 32): BF16 [vocab, 256] codebooks
+__global__ void __launch_bounds__(256) k_select_chain_bf16(const int32_t* cand, const float* unary, const float* gate,
+                                                           const uint16_t* pred, const uint16_t* succ,
+                                                           const int32_t* anchor, int32_t* out, float* score, int n,
+                                                           float* qout = nullptr, const float* tau_p = nullptr,
+                                                           const uint32_t* seed_p = nullptr,
+                                                           const uint32_t* ctr_p = nullptr) {
+    __shared__ float cond[256];
+    __shared__ float sc[16];
+    __shared__ int prev;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid == 0) prev = *anchor;
+    for (int i = 1; i <= n; ++i) {
+        __syncthreads();
+        cond[tid] = bf16_at(pred + (size_t) prev * 256, tid) * gate[(size_t) i * 256 + tid];
+        __syncthreads();
+        for (int cc = 2 * w; cc < 2 * w + 2; ++cc) {
+            const uint16_t* srow = succ + (size_t) cand[i * 16 + cc] * 256;
+            float s = 0.f;
+            for (int r = lane * 8; r < lane * 8 + 8; ++r) s += bf16_at(srow, r) * cond[r];
+            for (int o = 16; o > 0; o >>= 1) s += __shfl_xor(s, o, 32);
+            if (lane == 0) sc[cc] = s + unary[i * 16 + cc];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const float tau = tau_p ? *tau_p : 0.f;
+            const float te = tau > 0.f ? tau : 1.f;
+            int b = 0;
+            for (int j = 1; j < 16; ++j)
+                if (sc[j] > sc[b]) b = j;
+            float z = 0.f;
+            for (int j = 0; j < 16; ++j) z += expf((sc[j] - sc[b]) / te);
+            if (score) score[i - 1] = 1.f / z;
+            if (qout)
+                for (int j = 0; j < 16; ++j) qout[(i - 1) * 16 + j] = expf((sc[j] - sc[b]) / te) / z;
+            if (tau > 0.f) {
+                const uint64_t base = ((uint64_t) *seed_p << 32) ^ ((uint64_t) *ctr_p * 64 + 32 + (uint64_t) i) * 0xD6E8FEB86659FD93ull;
+                float bv = -INFINITY;
+                for (int j = 0; j < 16; ++j) {
+                    const float v = sc[j] / tau - logf(-logf(u01_hash(base + (uint64_t) j * 0x9E3779B97F4A7C15ull)));
+                    if (v > bv) { bv = v; b = j; }
+                }
+            }
+            out[i - 1] = cand[i * 16 + b];
+            prev = cand[i * 16 + b];
+        }
+    }
+}
+
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 }  // namespace
 
 void rms_rows(const float* x, const float* w, float* out, int n, int rows, float eps, void* stream, void* q8) {
@@ -483,10 +605,27 @@ size_t attn_scratch_floats(int heads, int hd, int window) {
 void block_attn(const float* q, const float* kring, const float* vring, const int32_t* pos, int heads, int heads_kv,
                 int hd, int ring, int window, float scale, float* part, float* out, void* stream) {
     const int nch = attn_chunks(window);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    const int hg = (heads / heads_kv) / 4;
+    k_dfa_part<<<dim3(heads_kv, nch, hg), 256, 0, (cudaStream_t) stream>>>(q, kring, vring, pos, heads, heads_kv, ring,
+                                                                           window, scale, part);
+#else
     k_dfa_part<<<dim3(heads_kv, nch), 256, 0, (cudaStream_t) stream>>>(q, kring, vring, pos, heads, heads_kv, ring, window,
                                                                       scale, part);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
     k_dfa_merge<<<dim3(heads, kRows), hd, 0, (cudaStream_t) stream>>>(part, heads, heads_kv, nch, out);
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+void block_attn_lo(const float* q, const float* kring, const float* vring, const int32_t* pos, const int32_t* lo_pos,
+                   int heads, int heads_kv, int hd, int ring, int window, float scale, float* part, float* out,
+                   void* stream) {
+    const int nch = attn_chunks(window);
+    const int hg = (heads / heads_kv) / 4;
+    k_dfa_part<<<dim3(heads_kv, nch, hg), 256, 0, (cudaStream_t) stream>>>(q, kring, vring, pos, heads, heads_kv, ring,
+                                                                           window, scale, part, lo_pos);
+    k_dfa_merge<<<dim3(heads, kRows), hd, 0, (cudaStream_t) stream>>>(part, heads, heads_kv, nch, out);
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 int attn_rows_ok(int heads, int heads_kv, int hd, int rows) {
     return heads_kv > 0 && heads == 4 * heads_kv && hd == 128 && rows >= 1 && rows <= kRowsMax;
 }
@@ -526,5 +665,17 @@ void select_chain_q(const int32_t* cand, const float* unary, const float* gate, 
     k_select_chain<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, (const uint8_t*) pred, (const uint8_t*) succ,
                                                         anchor, out, score, n, q, tau, seed, ctr);
 }
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+void select_chain_bf16(const int32_t* cand, const float* unary, const float* gate, const uint16_t* pred,
+                       const uint16_t* succ, const int32_t* anchor, int32_t* out, float* score, int n, void* stream) {
+    k_select_chain_bf16<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, pred, succ, anchor, out, score, n);
+}
+void select_chain_q_bf16(const int32_t* cand, const float* unary, const float* gate, const uint16_t* pred,
+                         const uint16_t* succ, const int32_t* anchor, int32_t* out, float* score, float* q,
+                         const float* tau, const uint32_t* seed, const uint32_t* ctr, int n, void* stream) {
+    k_select_chain_bf16<<<1, 256, 0, (cudaStream_t) stream>>>(cand, unary, gate, pred, succ, anchor, out, score, n, q,
+                                                             tau, seed, ctr);
+}
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 }  // namespace talus::q36::dflash

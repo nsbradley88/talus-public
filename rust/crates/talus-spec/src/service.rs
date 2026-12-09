@@ -778,6 +778,11 @@ pub struct DraftPolicy {
     bad: [f64; Self::K_BUCKETS],
     cok: [f64; Self::K_BUCKETS],
     cbad: [f64; Self::K_BUCKETS],
+    /// STRATA_SPEC_COST_FIXED=<f> (drafter track; Qwen4 build only): window costs from the fixed table 1 + f * (t - 1)
+    /// instead of measured wall-clock round times, so the lookup-vs-MTP choice depends on tokens only (seeded sampled
+    /// requests reproduce run to run; with measured times it flipped on timing noise).  Qwen4-35B on gfx1151: ~0.155.
+    #[cfg(feature = "qwen4_35b")]
+    fixed_row: Option<f64>,
 }
 
 impl Default for DraftPolicy {
@@ -814,6 +819,11 @@ impl DraftPolicy {
             bad: [0.0; Self::K_BUCKETS],
             cok: [0.0; Self::K_BUCKETS],
             cbad: [0.0; Self::K_BUCKETS],
+            #[cfg(feature = "qwen4_35b")]
+            fixed_row: std::env::var("STRATA_SPEC_COST_FIXED")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|f| f.is_finite() && *f > 0.0),
         }
     }
 
@@ -836,6 +846,39 @@ impl DraftPolicy {
             / (self.ok[b] + self.bad[b] + Self::K_PRIOR_N)
     }
 
+    /// Back to the fixed priors (all learned acceptance / cost state cleared; STRATA_SPEC_COST_FIXED re-read).
+    /// Used by STRATA_SPEC_SEED_ISOLATE for isolated requests (Qwen4 build only).
+    #[cfg(feature = "qwen4_35b")]
+    pub fn reset_stats(&mut self) {
+        *self = Self::new(self.max_t, self.margin);
+    }
+
+    #[cfg(feature = "qwen4_35b")]
+    pub fn cost_ms(&self, t: i32) -> f64 {
+        let t_idx = t.clamp(1, Self::K_MAX_T as i32) as usize;
+        if let Some(f) = self.fixed_row {
+            return 1.0 + f * ((t_idx as f64) - 1.0);
+        }
+        if self.cost_n[t_idx] > 0.0 {
+            return self.cost[t_idx];
+        }
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for u in 1..=Self::K_MAX_T {
+            if self.cost_n[u] > 0.0 {
+                let w = self.cost_n[u].min(20.0);
+                num += w * self.cost[u] * Self::K_SHAPE[t_idx] / Self::K_SHAPE[u];
+                den += w;
+            }
+        }
+        if den > 0.0 {
+            num / den
+        } else {
+            Self::K_SHAPE[t_idx]
+        }
+    }
+
+    #[cfg(not(feature = "qwen4_35b"))]
     pub fn cost_ms(&self, t: i32) -> f64 {
         let t_idx = t.clamp(1, Self::K_MAX_T as i32) as usize;
         if self.cost_n[t_idx] > 0.0 {
@@ -858,6 +901,13 @@ impl DraftPolicy {
     }
 
     #[inline]
+    #[cfg(feature = "qwen4_35b")]
+    fn stale(&self, t: usize) -> bool {
+        self.fixed_row.is_none() && self.cost_n[t] > 0.0 && (self.rounds - self.last[t]) > Self::K_STALE_ROUNDS
+    }
+
+    #[inline]
+    #[cfg(not(feature = "qwen4_35b"))]
     fn stale(&self, t: usize) -> bool {
         self.cost_n[t] > 0.0 && (self.rounds - self.last[t]) > Self::K_STALE_ROUNDS
     }
@@ -872,6 +922,52 @@ impl DraftPolicy {
         }
     }
 
+    #[cfg(feature = "qwen4_35b")]
+    pub fn choose(&self, t_mtp: i32, lookup_k: i32, match_len: i32) -> DraftPick {
+        let mut p = DraftPick {
+            lookup: false,
+            t: t_mtp.clamp(1, self.max_t),
+        };
+        if lookup_k <= 0 {
+            return p;
+        }
+        let base = self.mtp_tokens(p.t) / self.cost_ms(p.t);
+        let q = self.lookup_rate(match_len);
+        let mut e = 1.0;
+        let mut qi = 1.0;
+        let mut best = 0.0;
+        let mut best_t = 0i32;
+        let k_limit = lookup_k.min(self.max_t - 1);
+        for k in 1..=k_limit {
+            qi *= q;
+            e += qi;
+            let r = e / self.cost_ms(k + 1);
+            if r > best {
+                best = r;
+                best_t = k + 1;
+            }
+        }
+        let t_full = lookup_k.min(self.max_t - 1) + 1;
+        if best_t > 0 && best > base * (1.0 + self.margin) {
+            p.lookup = true;
+            p.t = best_t;
+            if best_t < t_full && q >= 0.85 && self.stale(t_full as usize) {
+                p.t = t_full;
+            }
+            return p;
+        }
+        if t_full > p.t
+            && self.fixed_row.is_none()
+            && (self.cost_n[t_full as usize] < Self::K_PROBES || self.stale(t_full as usize))
+            && q >= 0.85
+        {
+            p.lookup = true;
+            p.t = t_full;
+        }
+        p
+    }
+
+    #[cfg(not(feature = "qwen4_35b"))]
     pub fn choose(&self, t_mtp: i32, lookup_k: i32, match_len: i32) -> DraftPick {
         let mut p = DraftPick {
             lookup: false,
@@ -915,6 +1011,37 @@ impl DraftPolicy {
         p
     }
 
+    #[cfg(feature = "qwen4_35b")]
+    pub fn observe(&mut self, lookup: bool, t: i32, accepted: i32, match_len: i32, round_ms: f64) {
+        let t_clamped = t.clamp(1, Self::K_MAX_T as i32);
+        let t_idx = t_clamped as usize;
+        if round_ms > 0.0 && self.fixed_row.is_none() {
+            self.cost[t_idx] = if self.cost_n[t_idx] > 0.0 {
+                (1.0 - Self::K_COST_ALPHA) * self.cost[t_idx] + Self::K_COST_ALPHA * round_ms
+            } else {
+                round_ms
+            };
+            self.cost_n[t_idx] += 1.0;
+            self.last[t_idx] = self.rounds;
+        }
+        self.rounds += 1.0;
+        if lookup {
+            let b = Self::bucket(match_len);
+            self.ok[b] = Self::K_DECAY * self.ok[b] + (accepted as f64);
+            self.bad[b] =
+                Self::K_DECAY * self.bad[b] + if accepted < t_clamped - 1 { 1.0 } else { 0.0 };
+        } else {
+            let got = (accepted as f64) + 1.0;
+            self.mtp_tok[t_idx] = if self.mtp_n[t_idx] > 0.0 {
+                (1.0 - Self::K_TOK_ALPHA) * self.mtp_tok[t_idx] + Self::K_TOK_ALPHA * got
+            } else {
+                got
+            };
+            self.mtp_n[t_idx] += 1.0;
+        }
+    }
+
+    #[cfg(not(feature = "qwen4_35b"))]
     pub fn observe(&mut self, lookup: bool, t: i32, accepted: i32, match_len: i32, round_ms: f64) {
         let t_clamped = t.clamp(1, Self::K_MAX_T as i32);
         let t_idx = t_clamped as usize;
@@ -950,6 +1077,44 @@ impl DraftPolicy {
             / (self.cok[b] + self.cbad[b] + Self::K_PRIOR_N)
     }
 
+    #[cfg(feature = "qwen4_35b")]
+    pub fn chain(&self, t_mtp: i32, p_mtp: f64, k_avail: i32, match_len: i32) -> i32 {
+        let t_m = t_mtp.clamp(1, self.max_t);
+        let kmax = k_avail.min(self.max_t - t_m);
+        if kmax <= 0 {
+            return 0;
+        }
+        let e0 = self.mtp_tokens(t_m);
+        let base = e0 / self.cost_ms(t_m);
+        let c = self.chain_rate(match_len);
+        let p_m = p_mtp.clamp(0.0, 1.0);
+        let mut gain = 0.0;
+        let mut ci = 1.0;
+        let mut best = 0.0;
+        let mut best_k = 0i32;
+        for k in 1..=kmax {
+            ci *= c;
+            gain += ci;
+            let r = (e0 + p_m * gain) / self.cost_ms(t_m + k);
+            if r > best {
+                best = r;
+                best_k = k;
+            }
+        }
+        let t_full = (t_m + kmax) as usize;
+        if best_k > 0 && best > base * (1.0 + self.margin) {
+            if best_k < kmax && p_m * c >= 0.6 && self.stale(t_full) {
+                return kmax;
+            }
+            return best_k;
+        }
+        if self.fixed_row.is_none() && (self.cost_n[t_full] < Self::K_PROBES || self.stale(t_full)) && p_m * c >= 0.6 {
+            return kmax;
+        }
+        0
+    }
+
+    #[cfg(not(feature = "qwen4_35b"))]
     pub fn chain(&self, t_mtp: i32, p_mtp: f64, k_avail: i32, match_len: i32) -> i32 {
         let t_m = t_mtp.clamp(1, self.max_t);
         let kmax = k_avail.min(self.max_t - t_m);
@@ -986,6 +1151,45 @@ impl DraftPolicy {
         0
     }
 
+    #[cfg(feature = "qwen4_35b")]
+    pub fn observe_chain(
+        &mut self,
+        t_mtp: i32,
+        k: i32,
+        accepted: i32,
+        match_len: i32,
+        round_ms: f64,
+    ) {
+        let t_idx = (t_mtp + k).clamp(1, Self::K_MAX_T as i32) as usize;
+        if round_ms > 0.0 && self.fixed_row.is_none() {
+            self.cost[t_idx] = if self.cost_n[t_idx] > 0.0 {
+                (1.0 - Self::K_COST_ALPHA) * self.cost[t_idx] + Self::K_COST_ALPHA * round_ms
+            } else {
+                round_ms
+            };
+            self.cost_n[t_idx] += 1.0;
+            self.last[t_idx] = self.rounds;
+        }
+        self.rounds += 1.0;
+        let mtp_acc = accepted.min(t_mtp - 1);
+        let got = (mtp_acc as f64) + 1.0;
+        let tm_idx = t_mtp.clamp(1, Self::K_MAX_T as i32) as usize;
+        self.mtp_tok[tm_idx] = if self.mtp_n[tm_idx] > 0.0 {
+            (1.0 - Self::K_TOK_ALPHA) * self.mtp_tok[tm_idx] + Self::K_TOK_ALPHA * got
+        } else {
+            got
+        };
+        self.mtp_n[tm_idx] += 1.0;
+        if accepted < t_mtp - 1 {
+            return;
+        }
+        let b = Self::bucket(match_len);
+        let ok = accepted - (t_mtp - 1);
+        self.cok[b] = Self::K_DECAY * self.cok[b] + (ok as f64);
+        self.cbad[b] = Self::K_DECAY * self.cbad[b] + if ok < k { 1.0 } else { 0.0 };
+    }
+
+    #[cfg(not(feature = "qwen4_35b"))]
     pub fn observe_chain(
         &mut self,
         t_mtp: i32,

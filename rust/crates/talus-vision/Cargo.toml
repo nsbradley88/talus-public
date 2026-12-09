@@ -1,0 +1,17 @@
+[package]
+name = "talus-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native image encoder host side: preprocessing that bit-matches llama.cpp mtmd and HIP ImageEncoder (w3/vision-hip)"
+publish = false
+
+[features]
+default = []
+decode = ["dep:image"]
+hip = ["dep:hip-sys", "dep:talus-model"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"], optional = true }
+hip-sys = { workspace = true, optional = true }
+talus-model = { workspace = true, optional = true }

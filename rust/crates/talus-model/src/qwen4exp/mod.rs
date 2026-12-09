@@ -13,6 +13,8 @@ pub mod spec;
 pub mod state;
 pub mod verify_mtp;
 pub mod vision;
+#[cfg(feature = "qwen4_35b")]
+pub mod vision_cpp;
 pub mod vision_req;
 pub mod weights;
 
@@ -23,7 +25,9 @@ pub use cli::{
 };
 pub use conv_state::{CheckpointMeta, Piece5ConvState};
 pub use decode::Piece3Decode;
-pub use engine::{run_qwen4exp_cli, Qwen4ExpDriverState};
+pub use engine::{
+    run_qwen4exp_cli, run_qwen4exp_cli_with_vision, Qwen4ExpDriverState, VisionEncoderFactory,
+};
 pub use ffi::{
     Qwen4ExpKernels, TkQwen4ExpConvStateSizes, TkQwen4ExpKldReport, TkQwen4ExpPrefillStats,
     TkQwen4ExpRustDriver, TkQwen4ExpWeightsInfo,

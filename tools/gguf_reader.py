@@ -107,6 +107,42 @@ class GGUFFile:
             self.alignment = align
         pos = fh.tell()
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
+        self.raw_tensor_count = n_tensors
+        self._split_fused()
+
+    # Qwen4-35B-A3B  ): fused projections presented under Flash-Next's split names, as the C++ reader
+    # does (gguf_reader.hpp split_fused): rows of the first, then rows of the second, so each half is the same bytes
+    # at an offset.  A file without the fused names is untouched.
+    _FUSED = {
+        ".attn_qkv_gate.weight": (".attn_qkv.weight", ".attn_gate.weight", "ssm.inner_size"),
+        ".ssm_beta_alpha.weight": (".ssm_beta.weight", ".ssm_alpha.weight", None),
+        ".hc_attn_down_inject.weight": (".hc_attn_down.weight", ".hc_attn_inject.weight", "hyper_connection.count"),
+        ".hc_ffn_down_inject.weight": (".hc_ffn_down.weight", ".hc_ffn_inject.weight", "hyper_connection.count"),
+    }
+
+    def _split_fused(self) -> None:
+        arch = self.metadata.get("general.architecture")
+        if arch != "qwen4exp":
+            return
+        out: list[TensorInfo] = []
+        for t in self.tensors:
+            hit = next((k for k in self._FUSED if t.name.endswith(k)), None)
+            if hit is None:
+                out.append(t)
+                continue
+            a_suf, b_suf, key = self._FUSED[hit]
+            rows_b = self.metadata.get(f"{arch}.{key}") if key else (t.shape[1] // 2 if len(t.shape) == 2 else 0)
+            geom = BLOCK_GEOMETRY.get(t.type_name)
+            if len(t.shape) != 2 or not isinstance(rows_b, int) or not 0 < rows_b < t.shape[1] or geom is None \
+                    or t.shape[0] % geom[0]:
+                raise ValueError(f"{self.path.name}: cannot split fused tensor {t.name}")
+            row_bytes = t.shape[0] // geom[0] * geom[1]
+            stem = t.name[: -len(hit)]
+            rows_a = t.shape[1] - rows_b
+            out.append(TensorInfo(stem + a_suf, [t.shape[0], rows_a], t.type_id, t.type_name, t.offset))
+            out.append(TensorInfo(stem + b_suf, [t.shape[0], rows_b], t.type_id, t.type_name,
+                                  t.offset + rows_a * row_bytes))
+        self.tensors = out
 
     def _str(self, fh) -> str:
         (n,) = struct.unpack("<Q", fh.read(8))

@@ -32,7 +32,11 @@ namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
 inline constexpr int NG_N_EMBD = (int) strata::arch::qwen4exp::kEmbd;   // n_embd
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+inline constexpr int PLE_HEAD_DIM = strata::arch::qwen4exp::kQwen4_35b ? 128 : 160;   // qwen4exp.embedding_length_per_layer_input
+#else
 inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
@@ -46,7 +50,12 @@ inline constexpr float NG_RMS_EPS = strata::arch::qwen4exp::kRmsEps;
 
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+// Qwen4-35B-A3B: [128, 160003584] (about 10M rows a head; a row = 4 IQ4_NL blocks of 32 = 72 bytes; 16 rows = 2048)
+inline constexpr uint64_t PLE_TABLE_ROWS = strata::arch::qwen4exp::kQwen4_35b ? 160003584ull : 320001536ull;
+#else
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
@@ -189,6 +198,14 @@ public:
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-prefill L1b (c), cache first: as `gather_batch` (Direct mode, the same bytes), but this table's row cache is
+    /// consulted first and only the rows it misses are read, split in order over this table's reader and `extra`'s
+    /// (other Direct-mode tables of the same file); every row read goes into this table's cache. `hits` / `misses`
+    /// (optional) count the rows.
+    bool gather_split(const uint32_t* rows, size_t n_tokens, float* out, PleTable* const* extra, size_t n_extra,
+                      std::string& err, uint64_t* hits = nullptr, uint64_t* misses = nullptr);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);

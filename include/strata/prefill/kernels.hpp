@@ -68,6 +68,23 @@ void gr16_narrow(const float* R, uint16_t* R16, int64_t T, int fmt, void* stream
 // ---- GDN (state 128, 16 k heads, 48 v heads, 10240 conv channels, 4 taps)
 /// gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h];  beta[t,h] = sigmoid(ab[t, 48 + h])  (ab: [T, 96])
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// q4-prefill T21-L1m #5 (STRATA_Q4_GDN_AB=1, opt-in, rounding-level): ab[T, 2 HV] = X . [Wa; Wb]^T in one narrow kernel
+/// (X BF16 [T][K], plus the BF16x2 low part X_lo when non-null; Wa / Wb BF16 [HV][K]; fp32 accumulation), replacing the
+/// two hipBLASLt products of ssm_alpha / ssm_beta
+void gdn_ab_proj(const uint16_t* X, const uint16_t* X_lo, const uint16_t* Wa, const uint16_t* Wb, float* ab, int64_t T,
+                 int64_t K, void* stream);
+/// merge12 P2 (STRATA_Q4_ROUTER_WMMA=1, opt-in, rounding-level): the MoE router logits Y[T, N] = X . W^T on the gdn_ab recipe
+/// (X BF16 [T][K] plus the BF16x2 low part when non-null; W the router's BF16 weights [N][K], exactly the pack's FP32 values;
+/// fp32 accumulation), replacing bf16_proj's hipBLASLt products. False (nothing launched) unless N % 64 == 0 and K % 32 == 0.
+bool router_proj(const uint16_t* X, const uint16_t* X_lo, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                 void* stream, int64_t ldy = 0);
+/// merge12 P3b (STRATA_Q4_KV_WMMA=1, opt-in, rounding-level): the attention k and v projections in one launch, Yk[T, Nk] =
+/// X . Wk^T and Yv[T, Nv] = X . Wv^T (X FP16 [T][K]; Wk / Wv Q8_0 blocks decoded in the kernel to the dequant pass's FP16
+/// values; fp32 accumulation), replacing two dequant + GEMM pairs. False (nothing launched) unless Nk, Nv % 16 == 0, K % 32 == 0.
+bool kv_proj_q8(const uint16_t* X, const void* Wk, const void* Wv, float* Yk, float* Yv, int64_t T, int64_t Nk, int64_t Nv,
+                int64_t K, void* stream);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 /// The 4-tap causal conv + SiLU over the chunk (history [C][3] in, updated to the chunk's last three inputs), then
 /// the L2 norm of the q and k heads of every token.  h: [T, C].
 void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream);
@@ -107,6 +124,12 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 void moe_write_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* R,
                        const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
                        void* stream, uint16_t* xn16_lo = nullptr, int64_t ldx = 0);
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+/// Phase 1b Lever 4 (STRATA_PF_HC_R16): fused vec4 moe_combine + gr16_write_norm_rs on FP16 4-stream R.
+void moe16_write_norm_rs(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, uint16_t* R16,
+                         const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T,
+                         void* stream, int64_t ldx = 0);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd = nullptr);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *

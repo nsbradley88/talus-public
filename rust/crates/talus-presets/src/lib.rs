@@ -25,6 +25,8 @@ pub enum Edit {
     Flag(&'static str),
     /// Remove a flag, and its value when the next item is not a flag.
     Remove(&'static str),
+    /// Remove an environment variable of the engine process (unset differs from any value for some switches).
+    UnsetEnv(&'static str),
 }
 
 /// How a non-default choice affects the output.
@@ -353,6 +355,7 @@ pub fn apply_edits(args: &mut Vec<String>, env: &mut Vec<(String, String)>, edit
                     }
                 }
             }
+            Edit::UnsetEnv(k) => env.retain(|(ek, _)| ek != k),
         }
     }
 }
@@ -364,6 +367,7 @@ pub fn describe_edit(e: &Edit) -> String {
         Edit::Arg(f, v) => format!("{f} {v}"),
         Edit::Flag(f) => f.to_string(),
         Edit::Remove(f) => format!("(without {f})"),
+        Edit::UnsetEnv(k) => format!("(without {k})"),
     }
 }
 
@@ -429,12 +433,12 @@ mod tests {
     }
 
     #[test]
-    fn five_models_with_unique_ids() {
-        assert_eq!(MODELS.len(), 5);
+    fn seven_models_with_unique_ids() {
+        assert_eq!(MODELS.len(), 7);
         let mut ids: Vec<_> = MODELS.iter().map(|m| m.id).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 5);
+        assert_eq!(ids.len(), 7);
     }
 
     #[test]

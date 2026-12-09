@@ -728,6 +728,9 @@ impl GgufFile {
             }
         }
 
+        #[cfg(feature = "qwen4_35b")]
+        let (tensors, tensor_index) = split_fused(&metadata, tensors, tensor_index);
+
         Ok(Self {
             path,
             backing,
@@ -1018,4 +1021,62 @@ pub(crate) fn companion_size_for_hdr(path: &Path) -> Option<u64> {
     let size_path = PathBuf::from(format!("{prefix}.size"));
     let text = fs::read_to_string(size_path).ok()?;
     text.trim().parse::<u64>().ok()
+}
+
+
+/// Qwen4-35B-A3B  ): its converter stores three pairs of projections as one matrix, the rows of the first
+/// then the rows of the second (llama.cpp qwen4exp.cpp `create_merged`): attn_qkv_gate = [qkv | gate], ssm_beta_alpha =
+/// [beta | alpha], hc_{attn,ffn}_down_inject = [down | inject]. Rows are whole blocks and contiguous, so each half is the
+/// same bytes at an offset; the file is presented with Flash-Next's split names, as the C++ reader
+/// (`gguf_reader.hpp` `split_fused`) and tools/gguf_reader.py do. `tensor_count` stays the directory's own count.
+#[cfg(feature = "qwen4_35b")]
+fn split_fused(
+    metadata: &BTreeMap<String, GgufValue>,
+    tensors: Vec<TensorEntry>,
+    tensor_index: BTreeMap<String, usize>,
+) -> (Vec<TensorEntry>, BTreeMap<String, usize>) {
+    let arch = metadata.get("general.architecture").and_then(|v| v.as_str()).unwrap_or("");
+    if arch != "qwen4exp" || !tensors.iter().any(|t| t.name.ends_with("_inject.weight") || t.name.ends_with(".attn_qkv_gate.weight")) {
+        return (tensors, tensor_index);
+    }
+    let meta_u = |k: &str| metadata.get(&format!("{arch}.{k}")).and_then(|v| v.as_u64());
+    let mut out = Vec::with_capacity(tensors.len() + 160);
+    for t in tensors {
+        let spec: Option<(&str, &str, &str, Option<u64>)> = if t.name.ends_with(".attn_qkv_gate.weight") {
+            Some((".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight", meta_u("ssm.inner_size")))
+        } else if t.name.ends_with(".ssm_beta_alpha.weight") {
+            Some((".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight", Some(t.dims[1] / 2)))
+        } else if t.name.ends_with(".hc_attn_down_inject.weight") {
+            Some((".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight", meta_u("hyper_connection.count")))
+        } else if t.name.ends_with(".hc_ffn_down_inject.weight") {
+            Some((".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight", meta_u("hyper_connection.count")))
+        } else {
+            None
+        };
+        let Some((suffix, a_suf, b_suf, rows_b)) = spec else {
+            out.push(t);
+            continue;
+        };
+        let rows = t.dims[1];
+        match rows_b {
+            Some(rb) if t.n_dims == 2 && rb > 0 && rb < rows && t.byte_size % rows == 0 => {
+                let row_bytes = t.byte_size / rows;
+                let stem = &t.name[..t.name.len() - suffix.len()];
+                let mut a = t.clone();
+                a.name = format!("{stem}{a_suf}");
+                a.dims[1] = rows - rb;
+                a.byte_size = (rows - rb) * row_bytes;
+                let mut b = t.clone();
+                b.name = format!("{stem}{b_suf}");
+                b.dims[1] = rb;
+                b.offset = t.offset + (rows - rb) * row_bytes;
+                b.byte_size = rb * row_bytes;
+                out.push(a);
+                out.push(b);
+            }
+            _ => out.push(t),   // not splittable: left as stored (the loader then reports the missing split name)
+        }
+    }
+    let index = out.iter().enumerate().map(|(i, t)| (t.name.clone(), i)).collect();
+    (out, index)
 }

@@ -17,6 +17,10 @@
 #pragma once
 
 #include "strata/platform/direct_file.hpp"
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+#include "strata/kernels/ngram.hpp"
+#else
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 #include <cstdint>
 #include <string>
@@ -24,7 +28,11 @@
 
 namespace strata::ngram {
 
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+inline constexpr uint32_t ROW_BYTES = strata::kernels::PLE_ROW_BYTES;   ///< an IQ4_NL row (FN 90, Qwen4-35B 72); `open` takes the table's own size
+#else
 inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 inline constexpr uint32_t PAGE = 4096;
 
 struct ReaderStats {
@@ -91,6 +99,13 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+#if defined(STRATA_GEOMETRY_QWEN4_35B)
+    /// q4-prefill L1b (c), cache first: the rows the row cache holds copied to `out_raw` (out-of-range rows zeroed, as
+    /// `issue`), the indices of the others appended to `miss` (for a read elsewhere). Returns the cache hits.
+    size_t cache_lookup(const uint32_t* rows, size_t n, uint8_t* out_raw, std::vector<uint32_t>& miss);
+    /// rows another reader read from the same table, put into this reader's row cache (as its own reads are)
+    void cache_fill(const uint32_t* rows, const uint8_t* raw, size_t n);
+#endif  // STRATA_GEOMETRY_QWEN4_35B
 
 private:
     struct Impl;
