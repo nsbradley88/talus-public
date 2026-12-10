@@ -27,10 +27,17 @@ full and checked against its pinned SHA-256.
 | GLM-5.3-Flash | 33.3 (−0.6 %) | 34.8 (−0.3 %) | 35.7 (0.0 %) | 570 | 577 (+0.5 %) | 35.1 (0.0 %) |
 | MiMo-V2.6-Flash | 41.0 (−1.0 %) | 50.3 (0.0 %) | 65.8 (−0.2 %) | 727 | 659 (+0.6 %) | 43.0 (+0.2 %) |
 | Laguna-S-2.1 | 44.0 (−0.7 %) | 55.1 (0.0 %) | 125.7 (0.0 %) | 1,160 | 1,041 (+0.4 %) | 37.2 (+0.3 %) |
-| Qwen4-35B-A3B (new) | 104.3 | 129.5 | 172.3 | | | |
+| Qwen4-35B-A3B (new) | 104.3 | 129.5 | 172.3 | 2,317 | 2,482 | 89.8 |
+| DeepSeek V4.1 Flash (Preview)¹ | | | | 206 | 420 | 20.8 |
 
 Qwen4-35B-A3B is new in 2.0, so it has no v0.1.9 figure; its row was measured on the 2.0 release tarball with the
-configuration `talus setup` writes ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)).
+configuration `talus setup` writes ([docs/MODELS.md](docs/MODELS.md#qwen4-35b-a3b)), its pp2k / pp32k / tg32k cells with
+the same depth runs as the other rows (mean of two fresh servers).
+
+¹ Preview, streamed from disk: only the depth cells, measured the same way on the 2.0 release tarball with the
+configuration `talus setup` writes; its 32K prompt speed varied by about 8 % between the two runs,
+because experts stream from disk. Its chat, code and edit speeds (a different method) are in
+[docs/MODELS.md](docs/MODELS.md).
 
 The quality gates (long-context recall, an agentic smoke test on five coding tasks, logit rows against a frozen set,
 greedy output with drafts on and off, a 45-minute soak test) ran on both machines: the soaks on the desktop, the others
@@ -50,7 +57,7 @@ prompt weights on (measured on the laptop with a v0.1.6 build, same text and BF1
 Lower KL and higher top-1 = closer to BF16. With the exact int8 prompt path (`TALUS_Q27_W4I=0`, slower prompts)
 `UD-IQ4_XS` measures KL 0.0815 on code. `code` is served with speculative decoding as above; `tg32k` here is plain
 decode without it. Details, wiki text and all speed cells:
-[docs/RESULTS.md](docs/RESULTS.md#qwen38-27b-our-4-bit-weights-against-bf16).
+[docs/RESULTS.md](docs/RESULTS.md#qwen38-27b-our-4-bit-weights-against-bf16-v012).
 
 Against other engines on the same desktop, with the published v0.1.3 tarball (2026-11-03/04, one engine at a time,
 the same HTTP client and prompts; package power about 117-120 W for every engine):
@@ -86,7 +93,8 @@ cannot load our `UD-IQ4_XS` files, so they ran their documented `UD-Q4_K_XL` fil
 [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
 
 Talus is a fork of [Strata](https://github.com/Niko1221/Strata) (MIT). Strata runs Qwen3.8-Flash-Next on consumer
-GPUs. Talus keeps Strata's kernels, ports the host and the server to Rust, and adds four more models and kernels tuned
+GPUs. Talus keeps Strata's kernels, ports the host and the server to Rust, and adds six more models (Qwen3.8-27B,
+GLM-5.3-Flash, MiMo-V2.6-Flash, Laguna-S-2.1, Qwen4-35B-A3B and, as a Preview, DeepSeek V4.1 Flash) and kernels tuned
 for Strix Halo.
 
 In geology, talus is the slope of broken rock that collects at the foot of strata.
@@ -125,7 +133,9 @@ One model runs at a time; the machine serves nothing else.
 Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B also take images (from 2.0): `talus setup` installs each model's
 vision projector, and the server accepts pictures in Chat Completions, Messages and Responses requests.
 DeepSeek V4.1 Flash is a Preview: its output is exact (greedy output is the same with drafting on or off) and it passed
-its own quality gates, but its speed on one 128 GB machine is limited and we make no speed claims for it yet.
+its own quality gates, but its speeds on one 128 GB machine are below the targets we set for it; the figures measured
+on the desktop are in [docs/MODELS.md](docs/MODELS.md), the targets in the
+[release notes](https://github.com/nsbradley88/talus-public/releases).
 
 Files, defaults, switches and memory per model: [docs/MODELS.md](docs/MODELS.md).
 
@@ -246,7 +256,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`), the
 Anthropic API (`/v1/messages`), and llama.cpp's `/tokenize`, `/detokenize` and `/completion`, so most coding agents
-and chat UIs connect to it directly. With Qwen3.8-Flash-Next or Qwen3.8-27B, requests can carry images (see
+and chat UIs connect to it directly. With Qwen4-35B-A3B, Qwen3.8-Flash-Next or Qwen3.8-27B, requests can carry images (see
 [docs/MODELS.md](docs/MODELS.md#images)).
 
 - **Streaming** with server-sent events.
@@ -254,14 +264,16 @@ and chat UIs connect to it directly. With Qwen3.8-Flash-Next or Qwen3.8-27B, req
   OpenAI or Anthropic tool calls, for requests that declare tools. A request with no `tools` gets text. With
   `"tool_call_recovery": true` (the default) a declared tool's `<function=NAME>` without `<tool_call>` around it, or a
   call missing its `</tool_call>`, still counts as the call.
-- **`max_tokens`** past the context is shortened to the room left. `reasoning_budget_tokens` is ignored, with a warning
-  in the server log.
+- **`max_tokens`** past the context is shortened to the room left. A request with no room left at all gets HTTP 400
+  `context_length_exceeded` before any stream starts. `reasoning_budget_tokens` is ignored, with a warning in the server
+  log.
 - **Thinking control:** `enable_thinking` and `reasoning_effort` through `chat_template_kwargs` or top-level fields,
   or Anthropic's `thinking` object.
 - **Prompt cache:** a new request reuses the longest cached prefix of an earlier conversation and reads only the rest.
   The usage reports the reused tokens (`usage.prompt_tokens_details.cached_tokens`). An exact repeat or resend of a
   request gives the same answer as reading it cold (checked on all five models: Qwen3.8-27B, Qwen3.8-Flash-Next,
-  GLM-5.3-Flash, MiMo-V2.6-Flash and Laguna-S-2.1; GLM-5.3-Flash from v0.1.7). A later turn of a conversation, or a raw
+  GLM-5.3-Flash, MiMo-V2.6-Flash and Laguna-S-2.1; GLM-5.3-Flash from v0.1.7). For Qwen4-35B-A3B, a 2.0 release
+  candidate gave bit-identical first-token logits with the prompt cache on and off over 200 prompts. A later turn of a conversation, or a raw
   prompt that extends an earlier one, can differ from the same text read cold in one go, because the engine splits the
   prompt at other points; both answers are valid, and the same history gives the same answer every time (see "exact" in
   [docs/METHODOLOGY.md](docs/METHODOLOGY.md#exact-and-opt-in-numerics)).
@@ -275,10 +287,11 @@ and chat UIs connect to it directly. With Qwen3.8-Flash-Next or Qwen3.8-27B, req
 - **Engine restart:** if the engine crashes, the server restarts it, up to 3 times in 10 minutes
   ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#serving)). A streamed reply cut short by a crash ends with an error event.
 - **Timings:** each response carries prompt and decode timings, as llama.cpp's server does.
-- **Text only:** the models are served as text models. A request with an image, audio or file content part
-  (`image_url`, `input_image`, `image`, `input_audio`, `file`, ...) gets HTTP 400 with the error code
-  `unsupported_content` (on `/v1/messages`, an Anthropic `invalid_request_error`), instead of an answer that ignores
-  the attachment.
+- **Text only, except images:** Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B take images (`image_url`,
+  `input_image`, `image`) when their vision projector is installed; the other models are served as text models. A
+  request with a content part the model cannot take (an image for a text-only model, or audio or a file for any
+  model: `input_audio`, `file`, ...) gets HTTP 400 with the error code `unsupported_content` (on `/v1/messages`, an
+  Anthropic `invalid_request_error`), instead of an answer that ignores the attachment.
 
 `talus-server` starts the engine (`talus-cli`) as a subprocess and talks to it over stdin/stdout; see
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#serving).
