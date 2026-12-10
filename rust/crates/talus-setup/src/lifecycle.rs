@@ -150,6 +150,7 @@ pub fn start(h: &dyn Host, paths: &Paths, st: &SetupState, wait: bool) -> Result
         ("service", None)
     } else {
         std::fs::create_dir_all(&paths.state).map_err(|e| e.to_string())?;
+        rotate_server_log(paths)?;
         let pid = h.spawn_background(&paths.bin().join("talus-setup"), &log)?;
         ("background", Some(pid))
     };
@@ -185,6 +186,16 @@ pub fn start(h: &dyn Host, paths: &Paths, st: &SetupState, wait: bool) -> Result
         "started ({how}) but the server did not answer within 15 minutes; see {} and `talus doctor`",
         paths.tilde(&paths.state)
     ))
+}
+
+/// One log per background start: the previous run's server.log moves to server.log.prev (replacing an older one), so what a
+/// failed start shows from the log is that start's own output. Used by `talus start` and by setup's own first start.
+pub fn rotate_server_log(paths: &Paths) -> Result<(), String> {
+    let log = paths.state.join("server.log");
+    if log.exists() {
+        std::fs::rename(&log, paths.state.join("server.log.prev")).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The last `n` lines of a log file ("(empty)" if there is none).
@@ -372,7 +383,15 @@ mod tests {
         fn spawn_background(&self, _: &Path, log: &Path) -> Result<u32, String> {
             self.calls.borrow_mut().push("spawn".into());
             if self.spawn_dies {
-                std::fs::write(log, "loading\nhipMalloc: no ROCm-capable device\n").unwrap();
+                // `talus serve` appends to the log, as the real nohup redirection does
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(log)
+                    .unwrap();
+                f.write_all(b"loading\nhipMalloc: no ROCm-capable device\n")
+                    .unwrap();
                 return Ok(901);
             }
             self.procs
@@ -535,6 +554,30 @@ mod tests {
         h.after_start = Some("activating".into());
         h.slow.set(2);
         assert!(start(&h, &p, &st, true).unwrap().contains("(service)"));
+    }
+
+    #[test]
+    fn start_shows_only_this_starts_log_and_keeps_the_previous_one() {
+        let (p, st) = setup("lc-start-log", false);
+        let log = p.state.join("server.log");
+        std::fs::write(&log, "OLD RUN: something from yesterday\n").unwrap();
+        let mut h = Fake::new("inactive");
+        h.spawn_dies = true;
+        let e = start(&h, &p, &st, true).unwrap_err();
+        assert!(
+            e.contains("no ROCm-capable device") && !e.contains("OLD RUN"),
+            "{e}"
+        );
+        assert!(std::fs::read_to_string(p.state.join("server.log.prev"))
+            .unwrap()
+            .contains("OLD RUN"));
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("OLD RUN"));
+        // a second start replaces the older .prev with the log of the start before it
+        let e2 = start(&h, &p, &st, true).unwrap_err();
+        assert!(!e2.contains("OLD RUN"), "{e2}");
+        assert!(!std::fs::read_to_string(p.state.join("server.log.prev"))
+            .unwrap()
+            .contains("OLD RUN"));
     }
 
     #[test]

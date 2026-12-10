@@ -585,6 +585,9 @@ fn start_server(x: &Exec, paths: &Paths, st: &SetupState, use_service: bool) -> 
     } else {
         let log = paths.state.join("server.log");
         x.mkdir(&paths.state).map_err(|e| e.to_string())?;
+        if !x.dry_run {
+            crate::lifecycle::rotate_server_log(paths)?;
+        }
         x.run(
             &[
                 "sh".into(),
