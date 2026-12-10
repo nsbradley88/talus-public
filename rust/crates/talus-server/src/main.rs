@@ -10,6 +10,10 @@ fn main() {
     // talus#93: cap glibc arenas before the accept loop starts threads
     let _ = talus_server::heap::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("talus-server {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "Usage: talus-server [--config <path.json>] [--host <addr>] [--port <port>] [--model-name <name>] [--model-alias <alias>] [--api-key <key>] [--mock] [--mock-stdio-worker]"

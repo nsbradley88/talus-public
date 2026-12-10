@@ -167,6 +167,16 @@ pub fn migrate(x: &Exec, paths: &Paths, st: &mut SetupState) -> Result<(), Strin
     Ok(())
 }
 
+/// What `talus update` says when there is no setup state: after `install.sh --no-setup` the programs are installed but
+/// nothing is set up yet, so the next step is `talus setup`, not the one-liner.
+pub fn no_setup_message(paths: &Paths) -> &'static str {
+    if paths.bin().join("talus-setup").exists() {
+        "Talus is installed but not set up yet: run `talus setup` (then `talus update` works)"
+    } else {
+        "no setup found: install with the one-liner first (see README, Easy install)"
+    }
+}
+
 pub fn run(a: Args) -> i32 {
     let paths = Paths::from_env();
     ui::header(if a.dry_run {
@@ -177,9 +187,7 @@ pub fn run(a: Args) -> i32 {
     let mut st = match SetupState::load(&paths) {
         Ok(Some(s)) => s,
         Ok(None) => {
-            ui::error(
-                "no setup found: install with the one-liner first (see README, Easy install)",
-            );
+            ui::error(no_setup_message(&paths));
             return 1;
         }
         Err(e) => {
@@ -446,6 +454,22 @@ pub fn run_migrate(yes: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_setup_message_points_to_talus_setup_after_a_no_setup_install() {
+        let home = crate::testutil::tempdir("upd-nosetup");
+        let paths = Paths::under(&home);
+        // nothing installed: the one-liner
+        assert!(no_setup_message(&paths).contains("one-liner"));
+        // `install.sh --no-setup`: the programs are there, setup.json is not
+        std::fs::create_dir_all(paths.bin()).unwrap();
+        std::fs::write(paths.bin().join("talus-setup"), b"").unwrap();
+        let m = no_setup_message(&paths);
+        assert!(
+            m.contains("run `talus setup`") && !m.contains("one-liner"),
+            "{m}"
+        );
+    }
 
     #[test]
     fn update_fetches_only_files_new_to_an_installed_model() {

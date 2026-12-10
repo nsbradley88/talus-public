@@ -516,7 +516,8 @@ if [ -n "$PREBUILT" ]; then
     [ "$(sha256sum "$t/b.tgz" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$t/b.sha")" ] || die "the prebuilt archive does not match its sha256"
     ok "Download" "sha256 verified"
     # what the binaries need: MANIFEST.json in the archive's top folder
-    top=$(tar -tzf "$t/b.tgz" | head -n 1 | cut -d/ -f1)
+    # sed reads the whole listing: `head -n 1` closed the pipe early, and tar printed "stdout: write error" (SIGPIPE ignored)
+    top=$(tar -tzf "$t/b.tgz" | sed -n '1s#/.*##p')
     tar -xzf "$t/b.tgz" -C "$t" "$top/MANIFEST.json" 2>/dev/null || true
     need_rocm="" need_glibc=""
     if [ -r "$t/$top/MANIFEST.json" ]; then

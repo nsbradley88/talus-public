@@ -246,6 +246,23 @@ pub fn check_gpu(sys: &SysInfo) -> Check {
         .advice("Only gfx1151 (Ryzen AI Max / Radeon 8060S) is supported; other GPUs have no tuning tables yet.")
 }
 
+/// `talus serve` skips its GPU check when this is "1" (named in the refusal).
+pub const SERVE_SKIP_GPU_CHECK: &str = "TALUS_SERVE_SKIP_GPU_CHECK";
+
+/// `talus serve` without a gfx1151 GPU: talus-server would read the weights for a minute or more and then fail on the first
+/// GPU allocation, so serve refuses at once. The decision is doctor's own GPU check (`check_gpu`). None: go ahead.
+pub fn serve_gpu_refusal(sys: &SysInfo, skip: bool) -> Option<String> {
+    let c = check_gpu(sys);
+    if skip || c.verdict == Verdict::Pass {
+        return None;
+    }
+    Some(format!(
+        "not starting the server: {}. talus-server needs a Strix Halo GPU (gfx1151) with the amdgpu driver; `talus doctor` \
+         explains. {SERVE_SKIP_GPU_CHECK}=1 skips this check.",
+        c.detail
+    ))
+}
+
 pub fn check_groups(sys: &SysInfo) -> Check {
     let mut need: Vec<String> = Vec::new();
     for g in [sys.kfd_group.as_deref(), sys.render_group.as_deref()]
@@ -318,7 +335,18 @@ pub fn check_ram(sys: &SysInfo) -> Check {
 }
 
 /// The kernel-parameter checks. `need_pool`: a model that needs the raised pool is installed or chosen.
+/// Without a gfx1151 GPU they do not apply (the GPU check already fails): reported as skipped, with no fix to apply.
 pub fn check_boot(sys: &SysInfo, need_pool: bool) -> Vec<Check> {
+    if !sys.has_gfx1151() {
+        return [
+            ("gpu_pool", "GPU memory pool"),
+            ("kho", "Kexec-handover reserve"),
+            ("lockup", "GPU timeout"),
+        ]
+        .iter()
+        .map(|(id, t)| Check::new(id, t, Verdict::Skip, "not checked: no gfx1151 GPU"))
+        .collect();
+    }
     let st = boot::status(sys);
     let get = |k: &str| {
         st.iter()
@@ -1673,10 +1701,30 @@ mod tests {
         // without GLM or MiMo the default pool is fine
         let b = check_boot(&s, false);
         assert_eq!(b[0].verdict, Verdict::Info);
+        // serve: a gfx1151 machine goes ahead
+        assert_eq!(serve_gpu_refusal(&s, false), None);
         s.gpus = vec!["gfx1100".into()];
         assert_eq!(check_gpu(&s).verdict, Verdict::Fail);
         s.gpus.clear();
         assert_eq!(check_gpu(&s).verdict, Verdict::Fail);
+        // no GPU: serve refuses with doctor's own finding and names the escape hatch; the hatch lets it through
+        let m = serve_gpu_refusal(&s, false).expect("refused");
+        assert!(
+            m.contains("no AMD GPU compute device found") && m.contains(SERVE_SKIP_GPU_CHECK),
+            "{m}"
+        );
+        assert_eq!(serve_gpu_refusal(&s, true), None);
+        // no GPU: the kernel parameters are not checked and no boot fix is offered (still unset here)
+        let b = check_boot(&s, true);
+        assert_eq!(b.len(), 3);
+        assert!(
+            b.iter()
+                .all(|c| c.verdict == Verdict::Skip && c.fixes.is_empty()),
+            "{b:?}"
+        );
+        assert!(!b
+            .iter()
+            .any(|c| c.advice.as_deref().unwrap_or("").contains("lockup_timeout")));
         s.arch = "aarch64".into();
         assert_eq!(check_os(&s).verdict, Verdict::Fail);
     }

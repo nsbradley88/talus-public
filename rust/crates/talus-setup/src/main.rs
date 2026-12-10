@@ -166,6 +166,13 @@ fn serve() -> i32 {
             return 1;
         }
     };
+    // F4: without a gfx1151 GPU the server would read the weights for a minute or more and then fail; refuse now
+    let sys = talus_setup::probe::probe(std::path::Path::new("/"));
+    let skip = std::env::var(talus_setup::checks::SERVE_SKIP_GPU_CHECK).is_ok_and(|v| v == "1");
+    if let Some(m) = talus_setup::checks::serve_gpu_refusal(&sys, skip) {
+        ui::error(&m);
+        return 1;
+    }
     let args = match service::server_args(&paths, &st) {
         Ok(a) => a,
         Err(e) => {

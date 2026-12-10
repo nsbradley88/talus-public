@@ -61,6 +61,10 @@ fn parse_args() -> Result<Args, String> {
                 println!("{USAGE}");
                 std::process::exit(0);
             }
+            "-V" | "--version" => {
+                println!("talus-tui {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--server" | "-s" => a.server = Some(val(&mut i, "--server")?),
             "--interval" => {
                 a.interval_s = Some(

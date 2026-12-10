@@ -28,8 +28,9 @@ pub trait Host {
     fn exe_of(&self, pid: u32) -> Option<PathBuf>;
     /// SIGTERM.
     fn terminate(&self, pid: u32) -> Result<(), String>;
-    /// Start `talus serve` in the background (nohup, log appended to `log`).
-    fn spawn_background(&self, setup_exe: &Path, log: &Path) -> Result<(), String>;
+    /// Start `talus serve` in the background (nohup, log appended to `log`); returns its pid (`talus serve` execs
+    /// talus-server, so it is the server's pid).
+    fn spawn_background(&self, setup_exe: &Path, log: &Path) -> Result<u32, String>;
     /// GET /health on 127.0.0.1:port: Some(body) if it answers 200.
     fn health(&self, port: u16) -> Option<String>;
     fn sleep(&self, d: Duration);
@@ -143,16 +144,14 @@ pub fn start(h: &dyn Host, paths: &Paths, st: &SetupState, wait: bool) -> Result
             st.port
         ));
     }
-    let how = if st.service {
+    let log = paths.state.join("server.log");
+    let (how, child) = if st.service {
         h.service("start")?;
-        "service"
+        ("service", None)
     } else {
         std::fs::create_dir_all(&paths.state).map_err(|e| e.to_string())?;
-        h.spawn_background(
-            &paths.bin().join("talus-setup"),
-            &paths.state.join("server.log"),
-        )?;
-        "background"
+        let pid = h.spawn_background(&paths.bin().join("talus-setup"), &log)?;
+        ("background", Some(pid))
     };
     if !wait {
         return Ok(format!("started ({how})"));
@@ -164,12 +163,40 @@ pub fn start(h: &dyn Host, paths: &Paths, st: &SetupState, wait: bool) -> Result
                 st.host, st.port
             ));
         }
+        // a server that exited during start will never answer: say so now instead of after 15 minutes
+        let gone = match child {
+            Some(pid) => h.exe_of(pid).is_none(),
+            None => matches!(h.service_active().as_str(), "failed" | "inactive"),
+        };
+        if gone {
+            return Err(match child {
+                Some(pid) => format!(
+                    "the server (pid {pid}) exited during start; last lines of {}:\n{}",
+                    paths.tilde(&log),
+                    log_tail(&log, 12)
+                ),
+                None => "the talus service stopped during start; see `journalctl --user -u talus` and `talus doctor`"
+                    .into(),
+            });
+        }
         h.sleep(Duration::from_secs(5));
     }
     Err(format!(
         "started ({how}) but the server did not answer within 15 minutes; see {} and `talus doctor`",
         paths.tilde(&paths.state)
     ))
+}
+
+/// The last `n` lines of a log file ("(empty)" if there is none).
+fn log_tail(p: &Path, n: usize) -> String {
+    let s = std::fs::read_to_string(p).unwrap_or_default();
+    let lines: Vec<&str> = s.lines().collect();
+    let t = lines[lines.len().saturating_sub(n)..].join("\n");
+    if t.is_empty() {
+        "(empty)".into()
+    } else {
+        t
+    }
 }
 
 pub fn status(h: &dyn Host, paths: &Paths, st: &SetupState) -> String {
@@ -245,22 +272,25 @@ impl Host for Sys {
             ))
         }
     }
-    fn spawn_background(&self, setup_exe: &Path, log: &Path) -> Result<(), String> {
-        let s = std::process::Command::new("sh")
+    fn spawn_background(&self, setup_exe: &Path, log: &Path) -> Result<u32, String> {
+        let o = std::process::Command::new("sh")
             .args([
                 "-c",
                 &format!(
-                    "nohup '{}' serve >>'{}' 2>&1 </dev/null &",
+                    "nohup '{}' serve >>'{}' 2>&1 </dev/null & echo $!",
                     setup_exe.display(),
                     log.display()
                 ),
             ])
-            .status()
+            .output()
             .map_err(|e| e.to_string())?;
-        if s.success() {
-            Ok(())
-        } else {
-            Err("could not start the server in the background".into())
+        let pid = String::from_utf8_lossy(&o.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok();
+        match (o.status.success(), pid) {
+            (true, Some(p)) => Ok(p),
+            _ => Err("could not start the server in the background".into()),
         }
     }
     fn health(&self, port: u16) -> Option<String> {
@@ -287,6 +317,13 @@ mod tests {
         obey: bool,
         health: RefCell<Option<String>>,
         calls: RefCell<Vec<String>>,
+        /// the spawned server exits at once (no process, no health)
+        spawn_dies: bool,
+        /// sleeps before a started server answers /health
+        slow: std::cell::Cell<u32>,
+        /// what service_active says after `systemctl start` (None: keep `active`)
+        after_start: Option<String>,
+        active_now: RefCell<Option<String>>,
     }
     impl Fake {
         fn new(active: &str) -> Fake {
@@ -296,17 +333,29 @@ mod tests {
                 obey: true,
                 health: RefCell::new(None),
                 calls: RefCell::new(vec![]),
+                spawn_dies: false,
+                slow: std::cell::Cell::new(0),
+                after_start: None,
+                active_now: RefCell::new(None),
             }
         }
     }
     impl Host for Fake {
         fn service_active(&self) -> String {
-            self.active.clone()
+            self.active_now
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| self.active.clone())
         }
         fn service(&self, verb: &str) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("systemctl {verb}"));
             if verb == "start" {
-                *self.health.borrow_mut() = Some(r#"{"status":"ok","model":"m"}"#.into());
+                match &self.after_start {
+                    Some(a) => *self.active_now.borrow_mut() = Some(a.clone()),
+                    None => {
+                        *self.health.borrow_mut() = Some(r#"{"status":"ok","model":"m"}"#.into())
+                    }
+                }
             }
             Ok(())
         }
@@ -320,15 +369,32 @@ mod tests {
             }
             Ok(())
         }
-        fn spawn_background(&self, _: &Path, _: &Path) -> Result<(), String> {
+        fn spawn_background(&self, _: &Path, log: &Path) -> Result<u32, String> {
             self.calls.borrow_mut().push("spawn".into());
-            *self.health.borrow_mut() = Some(r#"{"status":"ok","model":"qwen3.8-27b"}"#.into());
-            Ok(())
+            if self.spawn_dies {
+                std::fs::write(log, "loading\nhipMalloc: no ROCm-capable device\n").unwrap();
+                return Ok(901);
+            }
+            self.procs
+                .borrow_mut()
+                .insert(900, PathBuf::from("/x/talus-server"));
+            if self.slow.get() == 0 {
+                *self.health.borrow_mut() = Some(r#"{"status":"ok","model":"qwen3.8-27b"}"#.into());
+            }
+            Ok(900)
         }
         fn health(&self, _: u16) -> Option<String> {
             self.health.borrow().clone()
         }
-        fn sleep(&self, _: Duration) {}
+        fn sleep(&self, _: Duration) {
+            self.calls.borrow_mut().push("sleep".into());
+            if self.slow.get() > 0 {
+                self.slow.set(self.slow.get() - 1);
+                if self.slow.get() == 0 {
+                    *self.health.borrow_mut() = Some(r#"{"status":"ok","model":"m"}"#.into());
+                }
+            }
+        }
     }
 
     fn setup(tag: &str, service: bool) -> (Paths, SetupState) {
@@ -433,6 +499,42 @@ mod tests {
         assert!(start(&h, &p, &st, true).unwrap().contains("(background)"));
         assert_eq!(*h.calls.borrow(), vec!["spawn"]);
         assert!(status(&h, &p, &st).contains("model: qwen3.8-27b"));
+    }
+
+    #[test]
+    fn start_reports_a_server_that_exits_during_start_at_once() {
+        // background: the spawned process is gone at the first check -> error with the log tail, no 15-minute wait
+        let (p, st) = setup("lc-start-dies", false);
+        let mut h = Fake::new("inactive");
+        h.spawn_dies = true;
+        let e = start(&h, &p, &st, true).unwrap_err();
+        assert!(
+            e.contains("exited during start") && e.contains("no ROCm-capable device"),
+            "{e}"
+        );
+        assert!(
+            !h.calls.borrow().iter().any(|c| c == "sleep"),
+            "{:?}",
+            h.calls.borrow()
+        );
+        // service: systemd reports failed -> error at once
+        let (p, st) = setup("lc-start-svc-fails", true);
+        let mut h = Fake::new("inactive");
+        h.after_start = Some("failed".into());
+        let e = start(&h, &p, &st, true).unwrap_err();
+        assert!(e.contains("service stopped during start"), "{e}");
+        // a slow but alive server is still waited for
+        let (p, st) = setup("lc-start-slow", false);
+        let h = Fake::new("inactive");
+        h.slow.set(3);
+        assert!(start(&h, &p, &st, true).unwrap().contains("(background)"));
+        assert_eq!(h.calls.borrow().iter().filter(|c| *c == "sleep").count(), 3);
+        // a slow service that is still activating is waited for too
+        let (p, st) = setup("lc-start-svc-slow", true);
+        let mut h = Fake::new("inactive");
+        h.after_start = Some("activating".into());
+        h.slow.set(2);
+        assert!(start(&h, &p, &st, true).unwrap().contains("(service)"));
     }
 
     #[test]
