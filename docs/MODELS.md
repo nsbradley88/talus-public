@@ -627,9 +627,10 @@ keeps as many layers' experts in memory as fit and reads the rest from disk whil
 | Run config | `--ds-profile edit` (`chat` is the other profile), 64K context, greedy sampling by default |
 | Checks | against the exact reference, with the shipped bounded prompt processing: KL 0.000781, same top token 99.462 %. Greedy output with exact prompt processing (`TALUS_DS_PF_TRIM=0`) is identical to the exact reference on 64 of 64 prompts. With the configuration `talus setup` writes, it is identical on 14 of 64: the bounded prefill changes near-ties (the earliest difference is at token 12, between two almost equally likely tokens), so its answers can differ from the reference. At 32K context, 12 of 12 served requests complete with either configuration. With 8,192-token prompt chunks all of them are token-identical to the reference; with setup's 1,408-token chunks 4 of 12 are: the chunk size changes near-ties in the text; every request still completes. With setup's configuration the replies repeat run to run 12/12. Also tool calls, needle 60K 15/15, agentic smoke test 5/5 (the repeat, needle and agentic figures were measured on an earlier 2.0 build whose DeepSeek output is identical to this release on the checks above), and a 45-minute soak without errors, on both of our machines |
 
-What we measured on one 128 GB machine with the shipped profiles (greedy, warm; cold first requests are slower):
-editing about 52 (laptop) / 56 (desktop) tok/s, code about 29 (laptop) / 31 (desktop) tok/s, chat about 16 (laptop) / 17 (desktop) tok/s depending on
-machine and prompt, and long prompts at about 310 (laptop) / 390 (desktop) tok/s (60K). These are not release-gated speed figures.
+What we measured on the desktop (Framework Desktop, 128 GB) with the configuration `talus setup` writes, over a
+45-minute soak (first / second half; edit and code greedy, chat sampled): editing 59.1 / 58.1 tok/s, code
+31.1 / 31.2 tok/s, chat 17.1 / 17.1 tok/s, and long prompts at 398 / 391 tok/s (60K, cold /
+warm). These are not release-gated speed figures.
 Its 45-minute soak had no errors, identical greedy repeats on the soak's prompts and no memory growth. On the desktop, after
 three warm-up rounds, its speed varies by at most ±0.9 % between rounds of the same chat, code or edit
 request, and by up to ±3.4 % for long-prompt requests (2K-deep). The first rounds after a start vary more (up to ±7.1 %).

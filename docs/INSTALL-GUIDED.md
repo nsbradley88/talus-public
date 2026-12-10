@@ -234,8 +234,8 @@ curl -fsSL https://raw.githubusercontent.com/nsbradley88/talus-public/main/insta
 
 **Uninstall:** if you installed the service, `systemctl --user disable --now talus`; then delete the folders above
 (and the kernel-parameter file, if setup wrote one, as shown under System settings). The installer also leaves the
-ROCm SDK's Python wheels in pip's cache, `~/.cache/pip` (about 1.6 GB); `pip cache purge` or deleting that folder
-removes them.
+ROCm SDK's Python wheels in pip's cache, `~/.cache/pip` (about 1.6 GB); deleting that folder
+(`rm -rf ~/.cache/pip`) removes them.
 
 ## Supported distributions
 
