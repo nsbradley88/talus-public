@@ -18,7 +18,8 @@ It never reboots by itself.
 - A Strix Halo machine: Ryzen AI Max with the Radeon 8060S (gfx1151) and 128 GB of memory.
 - Linux with the amdgpu driver (any current distribution has it). We test Ubuntu 24.04 and newer; the
   release machine runs Ubuntu 26.04. See [Supported distributions](#supported-distributions).
-- Disk: about 15 GB for the ROCm SDK and the build, plus the models you choose (17 GB to 118 GB each).
+- Disk: about 9 GB for the prebuilt programs and the ROCm SDK (about 15 GB when building from source), plus the
+  models you choose (20 GB to 264 GB each).
 - An internet connection. No accounts or tokens are needed: every download is public.
 
 ## Install
@@ -59,22 +60,29 @@ Run the same command again at any time: finished steps are skipped and a stopped
 
 ## Choosing models
 
-`talus setup` shows a report of the machine, then the five models:
+`talus setup` shows a report of the machine, then the seven models:
 
 ```
 [2/6] Models
-  #  Model                Download  Context With desktop   Answer / prompt  License
-  1  Qwen3.8-27B             17 GB  256K    yes            .. / ... tok/s   Apache-2.0
-  2  Qwen3.8-Flash-Next      94 GB  256K    yes            .. / ... tok/s   Qwen Community License 1.0
-  3  GLM-5.3-Flash          118 GB  64K     headless only  .. / ... tok/s   MIT
-  4  MiMo-V2.6-Flash         98 GB  192K    tight          .. / ... tok/s   MIT
-  5  Laguna-S-2.1            73 GB  256K    yes            .. / ... tok/s   OpenMDW-1.1
-  Speeds: tokens per second in chat (answer) and reading a 2K prompt, v0.1.3 on a GMKtec EVO-X2 desktop (Ryzen AI Max+ 395, 128 GB, about 120 W); a 70 W laptop is slower.
+  #  Model                Download  Context With desktop   Answer / prompt     License
+  1  Qwen3.8-27B             20 GB  256K    yes            .. / ... tok/s a    Apache-2.0
+  2  Qwen3.8-Flash-Next      95 GB  256K    yes            .. / ... tok/s a    Qwen Community License 1.0
+  3  GLM-5.3-Flash          118 GB  64K     headless only  .. / ... tok/s a    MIT
+  4  MiMo-V2.6-Flash         98 GB  256K    tight          .. / ... tok/s a    MIT
+  5  Laguna-S-2.1            73 GB  256K    yes            .. / ... tok/s a    OpenMDW-1.1
+  6  DeepSeek-V4.1-Flash    264 GB  64K     headless only  .. / ... tok/s b    MIT
+  7  Qwen4-35B-A3B           37 GB  256K    yes            ... / ... tok/s c   Apache-2.0
+  Speeds: tokens per second in chat (answer) and reading a prompt; the letter says where they were measured:
+  a: v0.1.3, GMKtec EVO-X2 desktop (Ryzen AI Max+ 395, 128 GB, about 120 W), 2K prompt
+  b: 2.0, 70 W laptop (Ryzen AI Max+ 395, 128 GB), prompt speed at a 60K prompt
+  c: 2.0, Framework Desktop (Ryzen AI Max+ 395, 128 GB), 2K prompt
   Models to install (numbers like 1,5 or all): [1]
 ```
 
-(The real table shows the chat and 2K-prompt speeds of the v0.1.3 release run on that desktop, rounded;
-[RESULTS.md](RESULTS.md) has the same figures with one decimal, and the machine each figure comes from.)
+(The real table shows each model's chat and prompt speeds, rounded, and a letter for the run they come from: a, the
+v0.1.3 release run on that desktop ([RESULTS.md](RESULTS.md) has the same figures with one decimal); b, DeepSeek V4.1
+Flash on 2.0 on our 70 W laptop, whose prompt figure is for a 60K prompt; c, Qwen4-35B-A3B on the 2.0 release build
+on the Framework Desktop.)
 
 - **Download** is the size with the drafters (speculative decoding), which are on by default. Since v0.1.2 that
   includes Laguna-S-2.1's DFlash drafter, our Q8_0 of poolside's drafter
@@ -220,11 +228,14 @@ curl -fsSL https://raw.githubusercontent.com/nsbradley88/talus-public/main/insta
 | `~/.config/talus/api-key` | only when the server is reachable from the network |
 | `~/.config/systemd/user/talus.service` | the optional service |
 | `~/.local/bin/talus`, `~/.local/bin/talus-tui` | the commands |
+| `~/.local/state/talus` | the server log and its process-id file |
 
 `TALUS_HOME` moves `~/.local/share/talus` elsewhere.
 
-**Uninstall:** `systemctl --user disable --now talus`, then delete the folders above (and the kernel-parameter
-file, if setup wrote one, as shown under System settings).
+**Uninstall:** if you installed the service, `systemctl --user disable --now talus`; then delete the folders above
+(and the kernel-parameter file, if setup wrote one, as shown under System settings). The installer also leaves the
+ROCm SDK's Python wheels in pip's cache, `~/.cache/pip` (about 1.6 GB); `pip cache purge` or deleting that folder
+removes them.
 
 ## Supported distributions
 

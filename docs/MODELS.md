@@ -1,6 +1,6 @@
 # Models
 
-Talus serves five models. This page lists, for each one, the files we run, the drafter, the arguments and
+Talus serves seven models. This page lists, for each one, the files we run, the drafter, the arguments and
 environment we ship, the switches that turn defaults off or opt into other numerics, and the memory it needs.
 
 How to read the switch tables:
@@ -18,7 +18,7 @@ How to read the switch tables:
 `"args"` and the variables in its `"env"` (or export them before starting the server). Speed and quality
 figures for every model are on [RESULTS.md](RESULTS.md).
 
-All five models run with a minimum of free memory (`MemAvailable`) in mind: the engine's memory accountant refuses any allocation
+The five models from v0.1.x run with a minimum of free memory (`MemAvailable`) in mind: the engine's memory accountant refuses any allocation
 that would leave less than 8 GiB free (GLM-5.3-Flash runs closest to it, at about 9 GiB). While serving, a shared memory
 guard frees caches it can rebuild when `MemAvailable` comes within 512 MiB of that floor, and if memory stays below the
 floor only the current request fails (`insufficient_memory`, HTTP 503) and the server keeps serving (GLM-5.3-Flash and
@@ -625,14 +625,15 @@ keeps as many layers' experts in memory as fit and reads the rest from disk whil
 | Weights | `UD-IQ1_M` from `j2ipper/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-a4096` at the [pinned commit](#pinned-model-files) |
 | Drafting | prompt lookup; the optional DSpark drafter (`j2ipper/DeepSeek-V4.1-Flash-DSpark`) adds its own drafts. Drafting never changes the output: with drafting on or off, greedy output is identical for the same prompt processing |
 | Run config | `--ds-profile edit` (`chat` is the other profile), 64K context, greedy sampling by default |
-| Checks | against the exact reference, with the shipped bounded prompt processing: KL 0.000781, same top token 99.462 %. Greedy output matches the exact reference REHEARSAL-ds_greedy with exact prompt processing (`TALUS_DS_PF_TRIM=0`); the default bounded prefill first differs at token 12 on that prompt, a near-tie between the top two tokens. 32K serving completes REHEARSAL-ds_serve32k; with setup's configuration the replies repeat run to run 12/12. Also tool calls, needle 60K 15/15, agentic smoke test 5/5, and a 45-minute soak without errors, on both of our machines |
+| Checks | against the exact reference, with the shipped bounded prompt processing: KL 0.000781, same top token 99.462 %. Greedy output with exact prompt processing (`TALUS_DS_PF_TRIM=0`) is identical to the exact reference on 64 of 64 prompts. With the configuration `talus setup` writes, it is identical on 14 of 64: the bounded prefill changes near-ties (the earliest difference is at token 12, between two almost equally likely tokens), so its answers can differ from the reference. At 32K context, 12 of 12 served requests complete with either configuration. With 8,192-token prompt chunks all of them are token-identical to the reference; with setup's 1,408-token chunks 4 of 12 are: the chunk size changes near-ties in the text; every request still completes. With setup's configuration the replies repeat run to run 12/12. Also tool calls, needle 60K 15/15, agentic smoke test 5/5 (the repeat, needle and agentic figures were measured on an earlier 2.0 build whose DeepSeek output is identical to this release on the checks above), and a 45-minute soak without errors, on both of our machines |
 
 What we measured on one 128 GB machine with the shipped profiles (greedy, warm; cold first requests are slower):
 editing about 52 (laptop) / 56 (desktop) tok/s, code about 29 (laptop) / 31 (desktop) tok/s, chat about 16 (laptop) / 17 (desktop) tok/s depending on
 machine and prompt, and long prompts at about 310 (laptop) / 390 (desktop) tok/s (60K). These are not release-gated speed figures.
-Its 45-minute soak had no errors, identical greedy repeats on the soak's prompts and no memory growth. On the desktop, its speed varies by
-REHEARSAL-ds_soak_var between rounds of the same request, with no trend, so it does not meet our
-±3 % speed-stability rule.
+Its 45-minute soak had no errors, identical greedy repeats on the soak's prompts and no memory growth. On the desktop, after
+three warm-up rounds, its speed varies by at most ±0.9 % between rounds of the same chat, code or edit
+request, and by up to ±3.4 % for long-prompt requests (2K-deep). The first rounds after a start vary more (up to ±7.1 %).
+Speed did not drift over a 45-minute soak (largest first-half vs second-half change 2.1 %).
 
 ## Pinned model files
 
@@ -687,7 +688,9 @@ In a talus-server run config, `"prompt_cache_disk": false` (or `"off"`, or a fol
 set the same variables for the engine. talus-tui shows the setting as "Prompt cache on disk".
 
 - **Exact.** For Qwen3.8-27B a restore from disk puts the same bytes back through the same code as a hit in memory,
-  so answers are bit-identical to an engine that never restarted. Laguna reloads the KV its live cache held; greedy answers are identical, and the drafter starts without context after a restore. For Qwen3.8-Flash-Next, a slot saved and
+  so answers are bit-identical to an engine that never restarted. Laguna reloads the KV its live cache held; greedy answers are identical, and the drafter starts without context after a restore. Both were re-checked on the 2.0 release build with the
+  configuration `talus setup` writes: after a restart, a follow-up turn restored from disk gave the same greedy reply, byte
+  for byte, as with the live cache. For Qwen3.8-Flash-Next, a slot saved and
   restored on the 2.0 release candidate reused 140 of 161 prompt tokens and its reply text equalled a
   cold run.
 - **Never stale.** Entries are keyed by the model files, the engine build, the kernel and BLAS libraries, the GPU and

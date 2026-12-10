@@ -114,7 +114,7 @@ These pictures come from the fake server, with its made-up speeds shown as x.
 
 ### 2 Models
 
-The five models with their size, shipped context and whether they are installed on this server. Move with the
+The models with their size, shipped context and whether they are installed on this server. Move with the
 arrow keys and press Enter to open a model's tuning panel. Applying there switches the server to that model.
 
 ```
@@ -326,7 +326,7 @@ The TUI uses three endpoints, which scripts can use too (with the API key when t
 
 - `GET /v1/talus/status`: model, state, context, free memory, totals and the last 20 requests (prompt and answer
   tokens, prompt and answer time, time to first token, drafts offered and accepted).
-- `GET /v1/talus/presets`: the five models, which ones are installed, and the current selection.
+- `GET /v1/talus/presets`: the models, which ones are installed, and the current selection.
 - `POST /v1/talus/apply`: `{"model": "<id>", "choices": {"<option>": "<value>"}, "bind": "local"|"lan",
   "api_key": "<new key>", "dry_run": true}`. Only `model` is required; options left out take our tuned default.
   With `dry_run` the server only lists the changes. Otherwise it answers 202 and restarts. Option ids and values

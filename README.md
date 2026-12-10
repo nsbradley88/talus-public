@@ -134,7 +134,8 @@ Files, defaults, switches and memory per model: [docs/MODELS.md](docs/MODELS.md)
 ### Easy install
 
 On a Strix Halo machine, one command installs everything into your home directory and walks you through choosing
-and downloading a model:
+and downloading a model (on a computer without that GPU it stops after its checks; add `| bash -s -- --force` instead
+of `| bash` to continue anyway):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nsbradley88/talus-public/main/install.sh | bash
