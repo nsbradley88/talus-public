@@ -929,7 +929,8 @@ pub fn check_model_files(m: &manifest::ModelInstall, st: &SetupState, deep: bool
     let mut total = 0u64;
     for f in m.selected_files(&choices) {
         total += f.size;
-        let p = dir.join(f.local_name());
+        // where setup keeps it: prep moves the verified Qwen4 DFlash2 files into <model>/dflash2/
+        let p = crate::prepare::installed_path(&dir, f);
         let size = std::fs::metadata(&p).map(|m| m.len()).ok();
         let problem = match size {
             None => Some(if dir.join(plan::part_name(f)).exists() {
@@ -1590,6 +1591,45 @@ pub fn worst(checks: &[Check]) -> Verdict {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn doctor_finds_a_prepared_dflash2_drafter() {
+        // a Qwen4 install with the default DFlash2 drafter after prep: its three files live in <model>/dflash2/ (DFLASH2 marker).
+        // The files check must not call them missing (before: "model.safetensors missing; config.json missing; LICENSE missing").
+        let home = crate::testutil::tempdir("doc-dfl2");
+        let paths = crate::paths::Paths::under(&home);
+        let mut st = crate::state::SetupState::new(&paths, home.join("src"), None);
+        st.models_dir = home.join("models");
+        let id = "qwen4-35b-a3b";
+        let c: crate::manifest::Choices = serde_json::from_str("{\"drafters\": true}").unwrap();
+        st.models.insert(id.into(), c);
+        let m = crate::manifest::get(id).unwrap();
+        let dir = st.model_dir(id);
+        let d2 = crate::prepare::qwen4_dflash2_dir(&dir);
+        std::fs::create_dir_all(&d2).unwrap();
+        for f in m.selected_files(&c) {
+            let p = if f.repo == crate::manifest::QWEN4_DFLASH2_REPO {
+                d2.join(f.local_name())
+            } else {
+                dir.join(f.local_name())
+            };
+            std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+        }
+        std::fs::write(
+            d2.join("DFLASH2"),
+            format!("dflash2 {}\n", crate::prepare::QWEN4_DFLASH2_FILES[0].2),
+        )
+        .unwrap();
+        let ck = check_model_files(m, &st, false);
+        for n in [
+            "model.safetensors missing",
+            "config.json missing",
+            "LICENSE missing",
+        ] {
+            assert!(!ck.detail.contains(n), "{}", ck.detail);
+        }
+        std::fs::remove_dir_all(home).ok();
+    }
+
     use super::*;
     use crate::manifest::Choices;
 

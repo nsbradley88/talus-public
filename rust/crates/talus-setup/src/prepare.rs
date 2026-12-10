@@ -220,6 +220,17 @@ pub fn qwen4_dflash2_dir(model_dir: &Path) -> PathBuf {
     model_dir.join("dflash2")
 }
 
+/// Where a model file lives after setup: the three Qwen4 DFlash2 files are moved into <model>/dflash2/ by prep once verified
+/// (qwen4_dflash2_ready); every other file stays at <model>/<name>. Callers that ask "is this file on disk?" use this, so a
+/// prepared drafter is not taken for a missing download.
+pub fn installed_path(model_dir: &Path, f: &crate::manifest::FileSpec) -> PathBuf {
+    if f.repo == crate::manifest::QWEN4_DFLASH2_REPO && qwen4_dflash2_ready(model_dir) {
+        qwen4_dflash2_dir(model_dir).join(f.local_name())
+    } else {
+        model_dir.join(f.local_name())
+    }
+}
+
 /// True when <model>/dflash2 holds the verified drafter (DFLASH2 marker naming the pinned weights, sizes match).
 pub fn qwen4_dflash2_ready(model_dir: &Path) -> bool {
     let d = qwen4_dflash2_dir(model_dir);

@@ -313,6 +313,68 @@ fn finish_update(x: &Exec, p: &mut Prompter, paths: &Paths, st: &mut SetupState,
 /// `talus migrate` (run by `talus update` with the freshly built binary): configs and unit to this version, a
 /// restart of a running server (asked), then the doctor. The doctor's verdict is shown, not the exit code: the update
 /// itself succeeded.
+/// The selected files of every installed model that are not on disk at all: what a new release added to a model the user already
+/// has (2.0: each Qwen3.8 model's vision projector, `mmproj-BF16.gguf`). Files that exist are left alone here (no re-hash of the
+/// weights during an update); a damaged file is still `talus doctor`'s job.
+pub fn missing_selected_files(
+    st: &SetupState,
+) -> Vec<(String, &'static crate::manifest::FileSpec)> {
+    let mut out = Vec::new();
+    for (id, choices) in &st.models {
+        let Some(m) = crate::manifest::get(id) else {
+            continue;
+        };
+        let dir = st.model_dir(id);
+        for f in m.selected_files(choices) {
+            if !crate::prepare::installed_path(&dir, f).exists() {
+                out.push((id.clone(), f));
+            }
+        }
+    }
+    out
+}
+
+/// After the configs are migrated: download what the new release needs for the installed models (the run configs written by
+/// `migrate` already refer to these files, so without them a server on the new version would not start). Before the service
+/// restart. A failed download is reported and left to `talus doctor`, which names the file and how to fix it.
+fn fetch_new_files(x: &Exec, st: &SetupState) {
+    let todo = missing_selected_files(st);
+    if todo.is_empty() {
+        return;
+    }
+    ui::say(&ui::bold(
+        "Downloading files this version needs for your models",
+    ));
+    let mut cache = Default::default();
+    for (id, f) in todo {
+        let dir = st.model_dir(&id);
+        if x.dry_run {
+            ui::dry(&format!(
+                "download {} for {} into {}",
+                f.local_name(),
+                id,
+                dir.display()
+            ));
+            continue;
+        }
+        let r = crate::download::fetch(
+            f,
+            &dir,
+            &crate::download::FetchOpts {
+                quiet: false,
+                check_published: true,
+            },
+            &mut cache,
+        );
+        if let Err(e) = r {
+            ui::error(&format!(
+                "{id}: {} not downloaded: {e} (`talus doctor --fix` retries)",
+                f.local_name()
+            ));
+        }
+    }
+}
+
 pub fn post_update(
     x: &Exec,
     p: &mut Prompter,
@@ -325,6 +387,7 @@ pub fn post_update(
         ui::error(&e);
         return 1;
     }
+    fetch_new_files(x, st);
     if st.service {
         let active = Command::new("systemctl")
             .args(["--user", "is-active", crate::service::UNIT])
@@ -383,6 +446,87 @@ pub fn run_migrate(yes: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_fetches_only_files_new_to_an_installed_model() {
+        // an install saved by v0.1.9: Flash-Next with its weights, pack inputs and drafter files on disk, no vision projector
+        let home = crate::testutil::tempdir("upd-missing");
+        let paths = Paths::under(&home);
+        let mut st = SetupState::new(&paths, home.join("src"), None);
+        st.models_dir = home.join("models");
+        let id = "qwen3.8-flash-next";
+        let mut c: crate::manifest::Choices = serde_json::from_str("{\"drafters\": true}").unwrap();
+        st.models.insert(id.into(), c);
+        let m = crate::manifest::get(id).unwrap();
+        let dir = st.model_dir(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in m.selected_files(&c) {
+            if f.role != crate::manifest::Role::Vision {
+                std::fs::write(dir.join(f.local_name()), b"x").unwrap();
+            }
+        }
+        // a pre-2.0 state has no "vision" key: it defaults to on, so the projector is now selected and missing
+        assert!(c.vision);
+        let miss = missing_selected_files(&st);
+        assert_eq!(
+            miss.len(),
+            1,
+            "{:?}",
+            miss.iter().map(|(_, f)| f.local_name()).collect::<Vec<_>>()
+        );
+        assert_eq!(miss[0].0, id);
+        assert_eq!(miss[0].1.local_name(), "mmproj-BF16.gguf");
+        // once it is there, nothing is fetched (existing files are never re-hashed by an update)
+        std::fs::write(dir.join("mmproj-BF16.gguf"), b"x").unwrap();
+        assert!(missing_selected_files(&st).is_empty());
+        // vision turned off: the projector is not wanted
+        std::fs::remove_file(dir.join("mmproj-BF16.gguf")).unwrap();
+        c.vision = false;
+        st.models.insert(id.into(), c);
+        assert!(missing_selected_files(&st).is_empty());
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn update_does_not_refetch_a_prepared_dflash2_drafter() {
+        // Qwen4 with the default DFlash2 drafter: prep moved its three files into <model>/dflash2/ and wrote the DFLASH2 marker
+        let home = crate::testutil::tempdir("upd-dfl2");
+        let paths = Paths::under(&home);
+        let mut st = SetupState::new(&paths, home.join("src"), None);
+        st.models_dir = home.join("models");
+        let id = "qwen4-35b-a3b";
+        let c: crate::manifest::Choices = serde_json::from_str("{\"drafters\": true}").unwrap();
+        st.models.insert(id.into(), c);
+        let m = crate::manifest::get(id).unwrap();
+        let dir = st.model_dir(id);
+        let d2 = crate::prepare::qwen4_dflash2_dir(&dir);
+        std::fs::create_dir_all(&d2).unwrap();
+        for f in m.selected_files(&c) {
+            let p = if f.repo == crate::manifest::QWEN4_DFLASH2_REPO {
+                d2.join(f.local_name())
+            } else {
+                dir.join(f.local_name())
+            };
+            std::fs::File::create(&p).unwrap().set_len(f.size).unwrap();
+        }
+        // without the marker the moved files count as missing (prep never verified them) ...
+        assert_eq!(missing_selected_files(&st).len(), 3);
+        // ... with it, nothing is fetched
+        std::fs::write(
+            d2.join("DFLASH2"),
+            format!("dflash2 {}\n", crate::prepare::QWEN4_DFLASH2_FILES[0].2),
+        )
+        .unwrap();
+        assert!(
+            missing_selected_files(&st).is_empty(),
+            "{:?}",
+            missing_selected_files(&st)
+                .iter()
+                .map(|(_, f)| f.local_name())
+                .collect::<Vec<_>>()
+        );
+        std::fs::remove_dir_all(home).ok();
+    }
 
     #[test]
     fn newest_release_tag_skips_candidates() {
