@@ -3,7 +3,7 @@
 //! Names, licenses, memory floors and the trade-off text of each option come from `talus_presets::MODELS` (the
 //! catalog the TUI and the server use). This file adds only what the catalog does not have: the files to download
 //! (Hugging Face repository, path, size, SHA-256, exactly as docs/MODELS.md lists them), how well each model fits
-//! next to a desktop session (docs/MODELS.md "System setup") and a one-line speed headline (`SPEED_SOURCE`: the v0.1.3 run;
+//! next to a desktop session (docs/MODELS.md "System setup") and a one-line speed headline (`SpeedSource`: which run each row comes from;
 //! memory figures: docs/RESULTS.md, release `RELEASE`).
 //!
 //! The SHA-256 values are the ones Hugging Face publishes for each file (the LFS object id), and for our own
@@ -14,9 +14,48 @@ use talus_presets::ModelSpec;
 
 /// The release the memory figures come from.
 pub const RELEASE: &str = "43c94474";
-/// Where the speed headlines (`chat_tps`, `prompt_tps`) come from: v0.1.3 measured on rc1 through the shipped talus-server.
-pub const SPEED_SOURCE: &str =
-    "v0.1.3 on a GMKtec EVO-X2 desktop (Ryzen AI Max+ 395, 128 GB, about 120 W)";
+/// Where a row's speed headline (`chat_tps`, `prompt_tps`) comes from. Each run is measured through the shipped
+/// talus-server; the table marks each row with its run's letter and prints the runs under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedSource {
+    /// v0.1.3 on rc1, 2K prompt.
+    V013Desktop,
+    /// Talus 2.0 on the laptop: prompt speed from a 60K needle (edit profile), not a 2K prompt.
+    V20Laptop60K,
+    /// Talus 2.0 release build on the Framework Desktop, 2K prompt.
+    V20FrameworkDesktop,
+}
+
+impl SpeedSource {
+    pub const ALL: [SpeedSource; 3] = [
+        SpeedSource::V013Desktop,
+        SpeedSource::V20Laptop60K,
+        SpeedSource::V20FrameworkDesktop,
+    ];
+
+    /// The letter after the row's speeds.
+    pub fn mark(self) -> &'static str {
+        match self {
+            SpeedSource::V013Desktop => "a",
+            SpeedSource::V20Laptop60K => "b",
+            SpeedSource::V20FrameworkDesktop => "c",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            SpeedSource::V013Desktop => {
+                "v0.1.3, GMKtec EVO-X2 desktop (Ryzen AI Max+ 395, 128 GB, about 120 W), 2K prompt"
+            }
+            SpeedSource::V20Laptop60K => {
+                "2.0, 70 W laptop (Ryzen AI Max+ 395, 128 GB), prompt speed at a 60K prompt"
+            }
+            SpeedSource::V20FrameworkDesktop => {
+                "2.0, Framework Desktop (Ryzen AI Max+ 395, 128 GB), 2K prompt"
+            }
+        }
+    }
+}
 /// The ROCm SDK the release was built and measured with: the repository's `rocm.version` file, which install.sh
 /// reads too (one place to re-pin).
 pub const ROCM_VERSION_FILE: &str = include_str!("../../../../rocm.version");
@@ -150,9 +189,10 @@ pub struct ModelInstall {
     /// GiB of optional speed copies the engine places only when they fit (the 27B's wide verify tile-plane copies,
     /// 13 GiB: dropped first, before the context shrinks, when memory is short or other programs use it); 0: none.
     pub auto_pack_gib: u32,
-    /// `SPEED_SOURCE` run: answer speed in chat (tok/s) and prompt speed at 2K (tok/s).
+    /// `speed_source` run: answer speed in chat (tok/s) and prompt speed (tok/s; the prompt size the source names).
     pub chat_tps: f32,
     pub prompt_tps: f32,
+    pub speed_source: SpeedSource,
     /// Shipped context, for the table.
     pub context: &'static str,
 }
@@ -422,6 +462,7 @@ pub const MODELS: &[ModelInstall] = &[
         auto_pack_gib: 13,
         chat_tps: 49.8,
         prompt_tps: 595.0,
+        speed_source: SpeedSource::V013Desktop,
         context: "256K",
     },
     ModelInstall {
@@ -470,6 +511,7 @@ pub const MODELS: &[ModelInstall] = &[
         auto_pack_gib: 0,
         chat_tps: 63.9,
         prompt_tps: 1102.0,
+        speed_source: SpeedSource::V013Desktop,
         context: "256K",
     },
     ModelInstall {
@@ -521,6 +563,7 @@ pub const MODELS: &[ModelInstall] = &[
         auto_pack_gib: 0,
         chat_tps: 34.1,
         prompt_tps: 561.0,
+        speed_source: SpeedSource::V013Desktop,
         context: "64K",
     },
     ModelInstall {
@@ -572,6 +615,7 @@ pub const MODELS: &[ModelInstall] = &[
         auto_pack_gib: 0,
         chat_tps: 40.0,
         prompt_tps: 734.0,
+        speed_source: SpeedSource::V013Desktop,
         context: "256K",
     },
     ModelInstall {
@@ -623,6 +667,7 @@ pub const MODELS: &[ModelInstall] = &[
         auto_pack_gib: 0,
         chat_tps: 44.2,
         prompt_tps: 1154.0,
+        speed_source: SpeedSource::V013Desktop,
         context: "256K",
     },
     ModelInstall {
@@ -715,6 +760,7 @@ pub const MODELS: &[ModelInstall] = &[
         // through talus-server (edit profile, PC 1408), measured over 3 seeds (not the 2K cell other models report)
         chat_tps: 22.5,
         prompt_tps: 374.0,
+        speed_source: SpeedSource::V20Laptop60K,
         context: "64K",
     },
     // Talus 2.0: Qwen4-35B-A3B. Its engine runs from bin/qwen4/ (GEOMETRY_DIRS). Values marked TUNE come from the
@@ -793,9 +839,11 @@ pub const MODELS: &[ModelInstall] = &[
         release_free_gib: 85,
         auto_context_gib: 0,
         auto_pack_gib: 0,
-        // TUNE: the 2.0 release run's chat and 2K prompt speeds
-        chat_tps: 0.0,
-        prompt_tps: 0.0,
+        // the 2.0 release build on the Framework Desktop through talus-server: chat 104.3 tok/s (the merge14/15 rows of
+        // record); 2K prompt: median of 12 fresh server starts
+        chat_tps: 104.3,
+        prompt_tps: 1838.8,
+        speed_source: SpeedSource::V20FrameworkDesktop,
         // the largest window that validated (operator 12-05 11:21Z)
         context: "256K",
     },

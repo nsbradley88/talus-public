@@ -541,10 +541,21 @@ fn native_pack_problems(v: &Value) -> Vec<String> {
         return Vec::new();
     }
     let val = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1]);
+    // Qwen4-35B-A3B on the C++ engine with the DFlash2 drafter: the engine sets the verify window itself (8) when
+    // STRATA_Q4_DFLASH / TALUS_Q4_DFLASH names the drafter (src/program/generate.cpp), so its config carries no --spec
+    let env_set = |k: &str| {
+        v.get("env")
+            .and_then(|e| e.get(k))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let q4_dflash2 = args.contains(&"--cpp-engine")
+        && (env_set("STRATA_Q4_DFLASH") || env_set("TALUS_Q4_DFLASH"));
     let mut bad = Vec::new();
-    if !val("--spec")
-        .and_then(|s| s.parse::<i64>().ok())
-        .is_some_and(|t| t >= 2)
+    if !q4_dflash2
+        && !val("--spec")
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|t| t >= 2)
     {
         bad.push(
             "a native pack needs --spec T (T >= 2); the engine will not start without it"
@@ -650,6 +661,12 @@ mod tests {
         let v = run_config(m, &ON, &c);
         let j = args(&v).join(" ");
         assert!(j.ends_with("--max-context 262144 --suffix-draft 3"), "{j}");
+        // the DFlash2 config has no --spec (the engine sets the window itself): doctor must not call it broken
+        assert!(
+            native_pack_problems(&v).is_empty(),
+            "{:?}",
+            native_pack_problems(&v)
+        );
         for gone in [
             "--spec ",
             "--mtp ",
@@ -1009,6 +1026,24 @@ mod tests {
         );
         assert!(q4_off.get("vision").is_none());
         assert_eq!(args(&q4), args(&q4_off));
+    }
+
+    #[test]
+    fn native_pack_spec_rule_still_applies_where_the_engine_needs_it() {
+        // a Flash-Next native pack without --spec: the engine exits before READY, so this stays a problem
+        let fx = json!({"args": ["--pack", "/m/pack", "--native", "/m/a.gguf", "--prefill", "auto:2048"], "env": {}});
+        assert_eq!(native_pack_problems(&fx).len(), 1);
+        // the C++ engine without the DFlash2 drafter and without --spec: the same
+        let q = json!({"args": ["--cpp-engine", "--pack", "/m/pack", "--native", "/m/a.gguf", "--prefill", "auto:16384"],
+                       "env": {"STRATA_Q4_DFLASH": ""}});
+        assert_eq!(native_pack_problems(&q).len(), 1);
+        // with the drafter named, no --spec is needed
+        let q2 = json!({"args": ["--cpp-engine", "--pack", "/m/pack", "--native", "/m/a.gguf", "--prefill", "auto:16384"],
+                        "env": {"STRATA_Q4_DFLASH": "/m/dflash2"}});
+        assert!(native_pack_problems(&q2).is_empty());
+        // --prefill is still required either way
+        let q3 = json!({"args": ["--cpp-engine", "--pack", "/m/pack", "--native", "/m/a.gguf"], "env": {"STRATA_Q4_DFLASH": "/m/dflash2"}});
+        assert_eq!(native_pack_problems(&q3).len(), 1);
     }
 
     #[test]

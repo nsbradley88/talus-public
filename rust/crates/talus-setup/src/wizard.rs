@@ -97,7 +97,21 @@ fn print_checks(cs: &[checks::Check]) {
 }
 
 fn speed(m: &ModelInstall) -> String {
-    format!("{:.0} / {:.0} tok/s", m.chat_tps, m.prompt_tps)
+    format!(
+        "{:.0} / {:.0} tok/s {}",
+        m.chat_tps,
+        m.prompt_tps,
+        m.speed_source.mark()
+    )
+}
+
+/// The lines under the table that say where each row's speeds were measured (one per source the table uses).
+pub fn speed_source_notes() -> Vec<String> {
+    manifest::SpeedSource::ALL
+        .iter()
+        .filter(|s| manifest::MODELS.iter().any(|m| m.speed_source == **s))
+        .map(|s| format!("  {}: {}", s.mark(), s.text()))
+        .collect()
 }
 
 fn short_license(l: &str) -> &str {
@@ -107,7 +121,7 @@ fn short_license(l: &str) -> &str {
 /// The model table.
 pub fn model_table(st: Option<&SetupState>, sys: &SysInfo, pool_ok: bool) -> Vec<String> {
     let mut lines = vec![format!(
-        "  {:<3}{:<20}{:>9}  {:<8}{:<15}{:<17}{}",
+        "  {:<3}{:<20}{:>9}  {:<8}{:<15}{:<20}{}",
         "#", "Model", "Download", "Context", "With desktop", "Answer / prompt", "License"
     )];
     for (i, m) in manifest::MODELS.iter().enumerate() {
@@ -116,7 +130,7 @@ pub fn model_table(st: Option<&SetupState>, sys: &SysInfo, pool_ok: bool) -> Vec
         let size = gb(m.download_bytes(&Choices::default()));
         let fit = m.desktop_fit.label();
         let row = format!(
-            "  {:<3}{:<20}{:>9}  {:<8}{:<15}{:<17}{}{}",
+            "  {:<3}{:<20}{:>9}  {:<8}{:<15}{:<20}{}{}",
             i + 1,
             spec.name,
             size,
@@ -146,10 +160,10 @@ fn ask_models(
     for l in model_table(st, sys, pool_ok) {
         println!("{l}");
     }
-    ui::note(&format!(
-        "Speeds: tokens per second in chat (answer) and reading a 2K prompt, {}; a 70 W laptop is slower.",
-        manifest::SPEED_SOURCE
-    ));
+    ui::note("Speeds: tokens per second in chat (answer) and reading a prompt; the letter says where they were measured:");
+    for l in speed_source_notes() {
+        println!("{l}");
+    }
     ui::note("One model serves at a time; install several to switch between them in talus-tui.");
     let have = st.map(|s| !s.models.is_empty()).unwrap_or(false);
     let default = if have {
@@ -689,6 +703,9 @@ fn run_inner(a: Args) -> Result<(), String> {
         for l in model_table(prev.as_ref(), &sys, pool_ok) {
             println!("{l}");
         }
+        for l in speed_source_notes() {
+            println!("{l}");
+        }
         ui::say(&format!(
             "Chosen: {}",
             v.iter()
@@ -1082,6 +1099,47 @@ mod tests {
     }
 
     #[test]
+    fn every_row_names_where_its_speeds_were_measured() {
+        let sys = SysInfo {
+            mem_total_kib: 125 * 1048576,
+            mem_avail_kib: 116 * 1048576,
+            ..Default::default()
+        };
+        let t = model_table(None, &sys, false).join("\n");
+        let notes = speed_source_notes();
+        // every row has measured speeds (no placeholder zeros) and a source the notes explain
+        for m in manifest::MODELS {
+            assert!(
+                m.chat_tps > 0.0 && m.prompt_tps > 0.0,
+                "{} has no measured speeds",
+                m.id
+            );
+            let tag = format!(" {}: ", m.speed_source.mark());
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with(&format!("  {}", tag.trim_start()))),
+                "{}",
+                m.id
+            );
+        }
+        // DeepSeek: 2.0 on the laptop, prompt at 60K; Qwen4: 2.0 on the Framework Desktop, 2K prompt
+        assert!(t.contains("22 / 374 tok/s b"), "{t}");
+        assert!(t.contains("104 / ") && t.contains(" tok/s c"), "{t}");
+        let j = notes.join("\n");
+        assert!(j.contains("a: v0.1.3, GMKtec EVO-X2"), "{j}");
+        assert!(
+            j.contains("b: 2.0, 70 W laptop") && j.contains("60K prompt"),
+            "{j}"
+        );
+        assert!(
+            j.contains("c: 2.0, Framework Desktop") && j.contains("2K prompt"),
+            "{j}"
+        );
+        assert_eq!(notes.len(), 3);
+    }
+
+    #[test]
     fn table_lists_five_models_with_fit_and_license() {
         let sys = SysInfo {
             mem_total_kib: 125 * 1048576,
@@ -1107,7 +1165,7 @@ mod tests {
             "40 / 734 tok/s",
             "44 / 1154 tok/s",
         ] {
-            assert!(t.contains(v), "{v}");
+            assert!(t.contains(&format!("{v} a")), "{v}");
         }
         assert!(t.contains("needs the GPU memory pool raised"));
         assert!(
