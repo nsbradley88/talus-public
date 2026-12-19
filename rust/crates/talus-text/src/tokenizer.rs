@@ -130,6 +130,29 @@ pub struct GgufTokenizerMetadata {
     pub chat_template: Option<String>,
 }
 
+/// Reasoning, tool-call and tool-response markers (the packer's `STRUCTURAL_TOKENS` in `tools/strata_tokenizer.py`).
+#[cfg(feature = "qwen4_35b")]
+const QWEN4_STRUCTURAL_TOKENS: [&str; 6] = [
+    "<think>",
+    "</think>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+];
+
+/// Qwen4-35B-A3B's GGUF marks the reasoning and tool-call markers CONTROL (3), and decoding drops control tokens, so the
+/// server would never see `</think>` or `<tool_call>` in the model's output. Mark them USER_DEFINED (4), as
+/// `tools/strata_tokenizer.py` does when it writes `<pack>/tokenizer`. Every other control token stays hidden.
+#[cfg(feature = "qwen4_35b")]
+fn retype_qwen4_structural_markers(tokens: &[String], types: &mut [i32]) {
+    for (token, ty) in tokens.iter().zip(types.iter_mut()) {
+        if *ty == 3 && QWEN4_STRUCTURAL_TOKENS.contains(&token.as_str()) {
+            *ty = 4;
+        }
+    }
+}
+
 /// Build the GPT-2 reversible byte-to-unicode mapping tables.
 pub fn bytes_to_unicode() -> ([char; 256], [Option<u8>; 324]) {
     let mut byte_to_char = ['\0'; 256];
@@ -352,7 +375,15 @@ impl Tokenizer {
             special.insert("add_bos".to_string(), Some(u32::from(add_bos)));
         }
         let pre = meta.pre.as_deref().unwrap_or("qwen35");
-        let mut tok = Self::new(meta.tokens, meta.merges, meta.token_type, pre, special)?;
+        #[allow(unused_mut)]
+        let mut token_type = meta.token_type;
+        #[cfg(feature = "qwen4_35b")]
+        if pre == "qwen4" {
+            if let Some(types) = token_type.as_mut() {
+                retype_qwen4_structural_markers(&meta.tokens, types);
+            }
+        }
+        let mut tok = Self::new(meta.tokens, meta.merges, token_type, pre, special)?;
         tok.chat_template = meta.chat_template;
         Ok(tok)
     }
