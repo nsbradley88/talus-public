@@ -254,6 +254,11 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## The server
 
+> **Known problem, Laguna-S-2.1, all versions up to 2.0:** if you edit or regenerate twice in a conversation of more
+> than about 2,600 tokens, each time further up, the next answer can miss or mix up what stands shortly before the
+> edited place. There is no error message. How to avoid it: [#25](https://github.com/nsbradley88/talus-public/issues/25). The fix comes with 2.1. MiMo-V2.6-Flash cannot restore
+> conversations saved with `/slots`, and has the same problem without its drafter: [#24](https://github.com/nsbradley88/talus-public/issues/24).
+
 The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`), the
 Anthropic API (`/v1/messages`), and llama.cpp's `/tokenize`, `/detokenize` and `/completion`, so most coding agents
 and chat UIs connect to it directly. With Qwen4-35B-A3B, Qwen3.8-Flash-Next or Qwen3.8-27B, requests can carry images (see
