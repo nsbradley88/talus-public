@@ -90,6 +90,199 @@ fn parse_sse(raw: &str) -> Vec<(Option<String>, String)> {
     events
 }
 
+#[cfg(feature = "qwen4_35b")]
+mod qwen4_gguf {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::sync::OnceLock;
+
+    fn tokenizer() -> ByteTokenizer {
+        static TOKENIZER: OnceLock<ByteTokenizer> = OnceLock::new();
+        TOKENIZER
+            .get_or_init(|| {
+                fn string(out: &mut Vec<u8>, value: &str) {
+                    out.extend((value.len() as u64).to_le_bytes());
+                    out.extend(value.as_bytes());
+                }
+
+                let (bytes, _) = talus_text::bytes_to_unicode();
+                let byte_tokens = bytes.map(|c| c.to_string());
+                let controls = [
+                    "<|im_start|>",
+                    "<|im_end|>",
+                    "<think>",
+                    "</think>",
+                    "<tool_call>",
+                    "</tool_call>",
+                    "<tool_response>",
+                    "</tool_response>",
+                ];
+                let count = (byte_tokens.len() + controls.len()) as u64;
+
+                // A GGUF v3 header with three metadata entries and no tensors.
+                let mut header = b"GGUF".to_vec();
+                header.extend(3u32.to_le_bytes());
+                header.extend(0u64.to_le_bytes());
+                header.extend(3u64.to_le_bytes());
+                string(&mut header, "tokenizer.ggml.pre");
+                header.extend(8u32.to_le_bytes()); // string
+                string(&mut header, "qwen4");
+                string(&mut header, "tokenizer.ggml.tokens");
+                header.extend(9u32.to_le_bytes()); // array
+                header.extend(8u32.to_le_bytes()); // string elements
+                header.extend(count.to_le_bytes());
+                for token in byte_tokens.iter().map(String::as_str).chain(controls) {
+                    string(&mut header, token);
+                }
+                string(&mut header, "tokenizer.ggml.token_type");
+                header.extend(9u32.to_le_bytes()); // array
+                header.extend(5u32.to_le_bytes()); // i32 elements
+                header.extend(count.to_le_bytes());
+                for _ in byte_tokens {
+                    header.extend(1i32.to_le_bytes()); // NORMAL
+                }
+                for _ in controls {
+                    header.extend(3i32.to_le_bytes()); // CONTROL, as in the Qwen4 GGUF
+                }
+
+                let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+                    .join(format!("qwen4-tokenizer-{}.gguf", std::process::id()));
+                std::fs::write(&path, header).unwrap();
+                let tokenizer = ByteTokenizer::load(&path, &[]);
+                std::fs::remove_file(path).unwrap();
+                tokenizer.unwrap()
+            })
+            .clone()
+    }
+
+    fn chat(script: &str, body: Value) -> String {
+        let tok = tokenizer();
+        let engine = Arc::new(ScriptedMockEngine::with_tokenizer(
+            tok.clone(),
+            vec![script.to_string()],
+            32768,
+        ));
+        let config = ServerConfig {
+            port: 0,
+            reasoning_recovery: false,
+            tool_call_recovery: false,
+            ..Default::default()
+        };
+        let state = Arc::new(ServiceState::new(config, engine, tok));
+        let server = TalusServer::bind(state).unwrap().start_background();
+        let (status, _, response) = raw_http_request(
+            server.port(),
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(&body.to_string()),
+        );
+        assert_eq!(status, 200, "{response}");
+        response
+    }
+
+    fn stream_choices(response: &str) -> Vec<Value> {
+        let mut events = parse_sse(response);
+        assert_eq!(events.pop().unwrap().1, "[DONE]");
+        events
+            .into_iter()
+            .map(|(_, data)| serde_json::from_str::<Value>(&data).unwrap()["choices"][0].take())
+            .collect()
+    }
+
+    fn reasoning_chat(stream: bool) -> String {
+        chat(
+            "<think>Sketch.<|im_start|></think>Answer.",
+            json!({
+                "messages": [{"role": "user", "content": "Hello"}],
+                "enable_thinking": true,
+                "stream": stream,
+            }),
+        )
+    }
+
+    #[test]
+    fn non_streaming_chat_splits_reasoning_and_content() {
+        let response: Value = serde_json::from_str(&reasoning_chat(false)).unwrap();
+        let choice = &response["choices"][0];
+        assert_eq!(choice["message"]["reasoning_content"], "Sketch.");
+        assert_eq!(choice["message"]["content"], "Answer.");
+        assert_eq!(choice["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn streaming_chat_splits_reasoning_and_content() {
+        let choices = stream_choices(&reasoning_chat(true));
+        let collect = |field: &str| -> String {
+            choices
+                .iter()
+                .filter_map(|choice| choice["delta"][field].as_str())
+                .collect()
+        };
+        assert_eq!(collect("reasoning_content"), "Sketch.");
+        assert_eq!(collect("content"), "Answer.");
+        assert_eq!(choices.last().unwrap()["finish_reason"], "stop");
+    }
+
+    fn tool_chat(stream: bool) -> String {
+        chat(
+            "<tool_call><function=get_weather><parameter=city>Paris</parameter></function></tool_call>",
+            json!({
+                "messages": [{"role": "user", "content": "Weather?"}],
+                "enable_thinking": false,
+                "stream": stream,
+                "tools": [{"type": "function", "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                }}],
+            }),
+        )
+    }
+
+    #[test]
+    fn non_streaming_chat_parses_tool_call() {
+        let response: Value = serde_json::from_str(&tool_chat(false)).unwrap();
+        let choice = &response["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert!(choice["message"]["content"].is_null());
+        let calls = choice["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        let args = calls[0]["function"]["arguments"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(args).unwrap(),
+            json!({"city": "Paris"})
+        );
+    }
+
+    #[test]
+    fn streaming_chat_parses_tool_call() {
+        let choices = stream_choices(&tool_chat(true));
+        let mut names = Vec::new();
+        let mut args = String::new();
+        for choice in &choices {
+            let delta = &choice["delta"];
+            assert_eq!(delta["content"].as_str().unwrap_or(""), "");
+            for calls in delta["tool_calls"].as_array().into_iter().flatten() {
+                assert_eq!(calls["index"], 0);
+                if let Some(name) = calls["function"]["name"].as_str() {
+                    names.push(name);
+                }
+                if let Some(fragment) = calls["function"]["arguments"].as_str() {
+                    args.push_str(fragment);
+                }
+            }
+        }
+        assert_eq!(names, ["get_weather"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&args).unwrap(),
+            json!({"city": "Paris"})
+        );
+        assert_eq!(choices.last().unwrap()["finish_reason"], "tool_calls");
+    }
+}
+
 fn context_limited_server(ctx: usize) -> ServerHandle {
     // Enforce the real engine's eight-token reserve and echo the received generation cap.
     let worker = r#"

@@ -642,6 +642,88 @@ mod tests {
         }
     }
 
+    /// `build_synthetic_metadata` with the reasoning, tool-call and tool-response markers typed the way Qwen4-35B-A3B's
+    /// GGUF types them: CONTROL (3).
+    fn qwen4_gguf_metadata(pre: &str) -> GgufTokenizerMetadata {
+        let mut meta = build_synthetic_metadata(pre);
+        meta.tokens.push("<tool_response>".to_string());
+        meta.tokens.push("</tool_response>".to_string());
+        let types = meta.token_type.as_mut().unwrap();
+        types.extend([3, 3]);
+        for (t, ty) in meta.tokens.iter().zip(types.iter_mut()) {
+            if t.starts_with("<think") || t.starts_with("</think") || t.contains("tool_call") {
+                *ty = 3;
+            }
+        }
+        meta
+    }
+
+    const MARKERS: [&str; 6] = [
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ];
+
+    #[cfg(feature = "qwen4_35b")]
+    #[test]
+    fn qwen4_gguf_markers_become_user_defined() {
+        let tok =
+            Tokenizer::from_gguf_metadata(qwen4_gguf_metadata("qwen4")).expect("build tokenizer");
+        let user = tok.user_defined_tokens();
+        for m in MARKERS {
+            assert!(user.contains(&m), "{m} should be USER_DEFINED");
+        }
+        // The other control tokens stay hidden.
+        let mut control = tok.control_tokens();
+        control.sort_unstable();
+        assert_eq!(
+            control,
+            [
+                "<|begin_of_box|>",
+                "<|end_of_box|>",
+                "<|endoftext|>",
+                "<|im_end|>",
+                "<|im_start|>"
+            ]
+        );
+    }
+
+    #[cfg(feature = "qwen4_35b")]
+    #[test]
+    fn qwen4_gguf_markers_survive_decoding() {
+        let tok =
+            Tokenizer::from_gguf_metadata(qwen4_gguf_metadata("qwen4")).expect("build tokenizer");
+        let im_end = tok.token_to_id("<|im_end|>").unwrap();
+        for m in MARKERS {
+            let id = tok.token_to_id(m).unwrap();
+            // Non-streaming: decode with skip_special keeps the marker.
+            assert_eq!(tok.decode(&[id, im_end], true), m);
+            // Streaming: the incremental detokenizer keeps it too.
+            let mut detok = tok.detokenizer(true);
+            assert_eq!(detok.push(id), m);
+            assert_eq!(detok.push(im_end), "");
+        }
+        // Without add_special, the encoder splits a marker in text into its single token.
+        let close = tok.token_to_id("</think>").unwrap();
+        assert_eq!(tok.encode("</think>", false), vec![close]);
+    }
+
+    #[test]
+    fn other_pre_tokenizers_keep_gguf_token_types() {
+        // Only the qwen4 vocabulary is re-typed; the GGUF's own types are kept for every other pre-tokenizer.
+        let tok =
+            Tokenizer::from_gguf_metadata(qwen4_gguf_metadata("qwen35")).expect("build tokenizer");
+        let control = tok.control_tokens();
+        for m in MARKERS {
+            assert!(control.contains(&m), "{m} should stay CONTROL for qwen35");
+        }
+        let close = tok.token_to_id("</think>").unwrap();
+        assert_eq!(tok.decode(&[close], true), "");
+    }
+
     #[test]
     fn detokenizer_streaming_utf8_parity() {
         // Matches serve/test_detok.py: multi-byte UTF-8 split across individual byte tokens
