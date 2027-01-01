@@ -270,8 +270,9 @@ and chat UIs connect to it directly. With Qwen4-35B-A3B, Qwen3.8-Flash-Next or Q
   `"tool_call_recovery": true` (the default) a declared tool's `<function=NAME>` without `<tool_call>` around it, or a
   call missing its `</tool_call>`, still counts as the call.
 - **`max_tokens`** past the context is shortened to the room left. A request with no room left at all gets HTTP 400
-  `context_length_exceeded` before any stream starts. `reasoning_budget_tokens` is ignored, with a warning in the server
-  log.
+  `context_length_exceeded` before any stream starts. `reasoning_budget_tokens`, in a request or in the run config,
+  limits the thinking: when it is reached, the server closes the thinking and the model goes on with its answer (0: no
+  budget).
 - **Thinking control:** `enable_thinking` and `reasoning_effort` through `chat_template_kwargs` or top-level fields,
   or Anthropic's `thinking` object.
 - **Prompt cache:** a new request reuses the longest cached prefix of an earlier conversation and reads only the rest.
