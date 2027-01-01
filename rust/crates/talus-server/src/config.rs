@@ -373,12 +373,6 @@ impl ServerConfig {
                     .ok_or_else(|| format!("config \"{key}\" must be true or false"))?;
             }
         }
-        // accepted for the old Python server's configs; this server has no such feature: say so
-        if cfg.reasoning_budget > 0 {
-            eprintln!(
-                "[talus-server] warning: reasoning_budget_tokens is not implemented by this server and has no effect"
-            );
-        }
         if val
             .get("reasoning_loop_recovery")
             .is_some_and(JsonValue::is_truthy)

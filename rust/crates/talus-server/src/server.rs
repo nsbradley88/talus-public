@@ -2252,14 +2252,6 @@ fn handle_post(
         }
     };
 
-    if json_body.contains_key("reasoning_budget_tokens")
-        && !BUDGET_WARNED.swap(true, Ordering::Relaxed)
-    {
-        eprintln!(
-            "[talus-server] warning: a request set reasoning_budget_tokens: this server does not implement it and ignores it"
-        );
-    }
-
     if req.path.starts_with("/v1/responses/") {
         let body = responses_error_body(
             "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses",
@@ -2503,8 +2495,32 @@ pub fn engine_err_code(msg: &str) -> Option<&'static str> {
         .then_some("insufficient_memory")
 }
 
-/// `reasoning_budget_tokens` in a request is warned about once per server run.
-static BUDGET_WARNED: AtomicBool = AtomicBool::new(false);
+/// What closes the thinking when it reaches its budget, as in `serve/server.py` (#123).
+const REASONING_WRAP_UP: &str =
+    "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+/// The tokens kept for the answer when a budget is cut down to fit `max_tokens` (#984).
+const ANSWER_RESERVE_MIN: usize = 512;
+
+/// The most tokens this request may think: its `reasoning_budget_tokens`, else the run config's. 0 or less is no budget,
+/// so a request can turn a configured one off. Lowered where `max_tokens` would leave no room for an answer. Not for
+/// replies with a schema, logprobs or images.
+fn reasoning_budget(prep: &PreparedChat, state: &ServiceState) -> Option<usize> {
+    if !prep.thinking
+        || prep.images.is_some()
+        || prep.sampling.json_schema.is_some()
+        || prep.sampling.logprobs.is_some()
+    {
+        return None;
+    }
+    let budget = match prep.sampling.reasoning_budget_tokens {
+        Some(n) => usize::try_from(n).unwrap_or(0),
+        None => state.config.reasoning_budget,
+    };
+    let reserve = (prep.max_new / 4)
+        .max(ANSWER_RESERVE_MIN)
+        .min(prep.max_new / 2);
+    (budget > 0).then(|| budget.min(prep.max_new - reserve).max(1))
+}
 
 /// What a streaming client is told when generation fails after the 200 went out.
 fn stream_error_message(e: &EngineError) -> String {
@@ -2769,6 +2785,13 @@ fn parse_sampling_from_req(
     defaults: &SamplingParams,
 ) -> Result<(SamplingParams, Vec<String>), String> {
     let mut s = defaults.clone();
+    if let Some(v) = req.get("reasoning_budget_tokens") {
+        if !v.is_null() {
+            s.reasoning_budget_tokens = Some(v.as_i64().ok_or_else(|| {
+                "reasoning_budget_tokens: must be an integer (0: no budget)".to_string()
+            })?);
+        }
+    }
     if let Some(v) = req.get("temperature") {
         if !v.is_null() {
             let f = v
@@ -3916,7 +3939,14 @@ where
     }
 
     let mut tracker = RequestTracker::begin(state, prep.ids.len());
-    let gen_req = GenerateRequest {
+    let budget = reasoning_budget(prep, state);
+    let wrap_up = match budget {
+        Some(_) => state.tokenizer.encode(REASONING_WRAP_UP, true),
+        None => Vec::new(),
+    };
+    let mut thought_ids: Vec<u32> = Vec::new();
+    let mut budget_reached = false;
+    let mut gen_req = GenerateRequest {
         prompt_ids: prep.ids.clone(),
         images: prep.images.clone(),
         max_new_tokens: prep.max_new,
@@ -3979,6 +4009,9 @@ where
             &mut |tok_id, lp| {
                 out_tokens += 1;
                 tracker.on_token(out_tokens);
+                if budget.is_some() {
+                    thought_ids.push(tok_id);
+                }
                 let piece = detok.push(tok_id);
                 let evs = parser.feed(&piece);
                 let now = Instant::now();
@@ -4022,11 +4055,80 @@ where
                     cancel.store(true, Ordering::SeqCst);
                     return false;
                 }
-                stopped_by_word.is_none()
+                // at a clean point: no tag held back, no character split across tokens
+                budget_reached = budget.is_some_and(|n| out_tokens >= n)
+                    && parser.state == ParserState::Reasoning
+                    && !parser.holds_text()
+                    && !detok.pending()
+                    && out_tokens + wrap_up.len() < prep.max_new;
+                stopped_by_word.is_none() && !budget_reached
             },
             &mut |_read, _total| {},
         )?
     };
+
+    // Close the thinking the way the model would and let it answer: the next prompt is this one plus what was generated
+    // plus the wrap-up, so the engine goes on from the prefix it already holds.
+    if budget_reached && !client_aborted && !cancel.load(Ordering::SeqCst) {
+        eprintln!("[talus-server] reasoning budget reached ({out_tokens} tokens): wrapping up the thinking");
+        for &tok_id in &wrap_up {
+            out_tokens += 1;
+            reasoning_tokens += 1;
+            let evs = parser.feed(&detok.push(tok_id));
+            if !emit_filtered(
+                evs,
+                &mut stop_matcher,
+                &mut stopped_by_word,
+                &mut all_events,
+                &mut on_event,
+            ) {
+                client_aborted = true;
+                break;
+            }
+        }
+        if !client_aborted {
+            gen_req.prompt_ids.append(&mut thought_ids);
+            gen_req.prompt_ids.extend_from_slice(&wrap_up);
+            gen_req.max_new_tokens = prep.max_new - out_tokens;
+            let rest = state.engine.generate(
+                &gen_req,
+                cancel.clone(),
+                &mut |tok_id| {
+                    out_tokens += 1;
+                    tracker.on_token(out_tokens);
+                    let evs = parser.feed(&detok.push(tok_id));
+                    let now = Instant::now();
+                    t_answer.get_or_insert(now);
+                    t_last = Some(now);
+                    if !evs.is_empty() || parser.state == ParserState::Call {
+                        answer_tokens += 1 + std::mem::take(&mut held_answer_tokens);
+                    } else if parser.holds_text() {
+                        held_answer_tokens += 1;
+                    }
+                    if !emit_filtered(
+                        evs,
+                        &mut stop_matcher,
+                        &mut stopped_by_word,
+                        &mut all_events,
+                        &mut on_event,
+                    ) {
+                        client_aborted = true;
+                        cancel.store(true, Ordering::SeqCst);
+                        return false;
+                    }
+                    stopped_by_word.is_none()
+                },
+                &mut |_read, _total| {},
+            )?;
+            timings.predicted_ms += rest.predicted_ms;
+            timings.draft_n = timings.draft_n.zip(rest.draft_n).map(|(a, b)| a + b);
+            timings.draft_accepted = timings
+                .draft_accepted
+                .zip(rest.draft_accepted)
+                .map(|(a, b)| a + b);
+            timings.finish_reason = rest.finish_reason;
+        }
+    }
 
     if !client_aborted && stopped_by_word.is_none() {
         let tail = detok.flush();

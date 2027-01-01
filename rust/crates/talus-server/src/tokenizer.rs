@@ -319,6 +319,11 @@ pub struct Detokenizer {
 }
 
 impl Detokenizer {
+    /// Part of a character is waiting for the tokens that complete it.
+    pub fn pending(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
     pub fn new(tok: &ByteTokenizer) -> Self {
         Self {
             tok: tok.clone(),
